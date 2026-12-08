@@ -59,3 +59,23 @@ Enabling requires `BDO_SITEMAIL_AGENT_REVIEW_WRITES_ENABLED=1` plus an independe
 | approve | APPROVE | optional `note` | Records owner approval after a reviewer pass on the current revision; never delivers |
 
 Every success explicitly says `delivery:"none"`. Existing historical checker notes are visible but do not qualify as a pass on the current edit without a verifiable content binding. Draft edits generate a new sealed content generation and invalidate local review and approval, even if changed back to identical wording; version and review history are retained encrypted. No scheduled runner, provider, publication, mail send, or support for external reviewer credentials is added.
+
+### Optional Brain Box proposal review and private version rollback
+
+Original CallBots agent publishing requires independent role keys, a pass for both Improvement and Accuracy on one exact revision, an unchanged base, an unlocked entry and auto-publish enabled. Its separate owner **Update** bypasses checks and writes to that install's answering KB; do not expose that command on the Best Deal On surface. The Best Deal On review bridge uses the native proposal state, checks, and audit/version files on the **isolated** private overlay. The one authenticated owner records two checklist dimensions, not two independent agents.
+
+Default off. Set `BDO_SITEMAIL_BRAIN_REVIEW_WRITES_ENABLED=1` and a distinct 64-lowercase-hex `BDO_SITEMAIL_BRAIN_REVIEW_WRITE_TOKEN` only after configuring the owner session/CSRF bridge. The typed mutations require the new bearer; existing reads still use the SiteMail owner bearer. All requests remain server-to-server.
+
+| Suffix after `/internal/bdo/sitemail/brain-box/` | JSON body |
+|---|---|
+| GET `review-controls` | Returns `review_writes`, `knowledge_scope:"private_overlay_only"`, `live_published:false` |
+| POST `proposals` | `{confirm:"CREATE_PROPOSAL",slug,title,text,reason}` |
+| POST `proposal/{id}/update` | `{confirm:"UPDATE_PROPOSAL",rev,title,text,reason}` |
+| POST `proposal/{id}/review` | `{confirm:"RECORD_REVIEW",rev,check:"improvement"|"accuracy",pass:boolean,reason}` |
+| POST `proposal/{id}/reject` | `{confirm:"REJECT_PROPOSAL",rev,reason}` |
+| POST `proposal/{id}/apply-private` | `{confirm:"APPLY_PRIVATE",rev,reason}` |
+| POST `entry/{slug}/revert-private` | `{confirm:"REVERT_PRIVATE",version,current_version,reason}`; version comes from existing owner entry versions |
+
+Reads use the native folder/proposal/detail/activity/versions endpoints documented above. Updates clear both prior checks; a failed check is rejected natively. Applying requires both passes for the exact active revision and a fresh match of the base and lock state. Revert makes a new private version. Successful typed writes return `knowledge_scope:"private_overlay_only",live_published:false`. The native status label `published` means the selected draft was applied **within the private overlay** here; owner UI should label it accordingly, never as publicly published or live on the phone. The bridged host catalog callback is read-only and never reset by a private mutation. External agent keys/claims, automatic or customer-facing publishing, live missed-question resolution, and public article visibility remain unmounted.
+
+Run `node --test test/bdo-brain-review.test.js` to verify this flow with in-process streams, temporary disk and a transport that rejects external access. No TCP listener is opened.

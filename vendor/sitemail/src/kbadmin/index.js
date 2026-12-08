@@ -316,7 +316,7 @@ function createKbAdmin({ dataDir, kbApiStore, tenant, kbReset, publicReset = () 
     const t = tid(); if (!t) return null;
     return { config: () => web.config(t), logItem: (b) => { const r = web.logItem(t, b); if (r.ok) store.emit(t, { type: 'web_answer', action: 'web_answer_logged', slug: '', proposal_id: r.item.id }); return r; }, updateItem: (id, b) => web.updateItem(t, id, b) };
   };
-  return { store, web, webResearchFor, runner, streamCount: () => streams.size, closeStreams, isAgentPath, agentRoute, ownerRoute, recordOwnerApi, liveLookup, labelsFor, folderOf };
+  return { store, web, webResearchFor, runner, streamCount: () => streams.size, closeStreams, isAgentPath, agentRoute, ownerRoute, recordOwnerApi, liveLookup, invalidateCatalog:invalidate, labelsFor, folderOf };
 }
 
 // Deploy stages (checklist section 8): stage A ships the API, data and keys with the owner page switched off;

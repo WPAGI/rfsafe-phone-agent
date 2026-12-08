@@ -1,6 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const legacy = require('./bdo-legacy-ops');
+const {outboundPreflight} = require('./owner/preflight');
 const mutations = require('./bdo-legacy-ops-write');
 const { readJsonl } = require('./owner/summary');
 const { ReceivedMail, addrDomain } = require('./mail/client');
@@ -18,7 +19,7 @@ function createOps(deps = {}) {
   const hash = v => crypto.createHash('sha256').update(v).digest();
   const digest = hash('Bearer ' + secret);
   const writeDigest = hash(writeKey);
-  const allowed = new Set(['calls', 'texts', 'sent-email', 'incoming-mail', 'missed', ...legacy.VIEWS]);
+  const allowed = new Set(['calls', 'texts', 'sent-email', 'incoming-mail', 'missed', ...legacy.VIEWS, ...(env.BDO_OUTBOUND_PREFLIGHT_ENABLED==='1'?['outbound-preflight']:[])]);
   const clip = (v, n = 180) => typeof v === 'string' ? v.slice(0, n) : '';
   const contact = v => clip(v, 160).replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]').replace(/\+?\d[\d .()-]{7,}\d/g, '[number]');
   let count = 0, limitFrom = -Infinity, inbox = null, inboxAt = -Infinity, pending = null;
@@ -46,6 +47,10 @@ function createOps(deps = {}) {
     try {
       if (write) { const r = await mutations.write(req, deps, t, n, kind); return respond(res, r.status, r.body); }
       let rows;
+      if (kind === 'outbound-preflight') {
+        if (!deps.owner?.files?.pins || typeof deps.owner?.pins?.has !== 'function') return respond(res,503,{error:'source_unavailable'});
+        rows = [outboundPreflight({tenant:t,pinSet:deps.owner.pins.has(t.id),publicBaseUrl:deps.publicBaseUrl,mode:'live'})];
+      }
       if (legacy.VIEWS.has(kind)) rows = legacy.project(kind, deps, t, n);
       if (kind === 'calls') rows = order((callRecords.read()).filter(mine),r=>r.at).map(r=>({at:clip(r.at,40), direction:clip(r.direction||'inbound',32), seconds:Number.isFinite(r.seconds)?r.seconds:null}));
       if (kind === 'texts' || kind === 'sent-email') rows = order((sentMessages.list(kind==='texts'?'sms':'email')).filter(mine),r=>r.at).map(r=>({at:clip(r.at,40), status:clip(r.status||'recorded',32), subject:contact(r.subject)}));

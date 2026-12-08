@@ -8,6 +8,7 @@ const { createKbAdmin } = require('./src/kbadmin');
 const { ReceivedMail, merge } = require('./src/mail/client');
 const { open } = require('./src/kbapi');
 const { catalog } = require('./src/kbcontrol');
+const { createBrainReview, path: brainReviewPath } = require('./bdo-brain-review');
 
 const PREFIX = '/internal/bdo/sitemail';
 const ID = '[a-zA-Z0-9-]{8,80}';
@@ -82,6 +83,9 @@ function mountBestDealOnPrivate({ env = process.env, dataDir, tenant, bestDealOn
     reviewToken !== token && reviewToken !== enc;
   const key = env.BDO_SITEMAIL_RESEND_READ_KEY ||
     (env.BDO_SITEMAIL_ALLOW_LEGACY_READ_KEY === '1' ? env.RESEND_MAIL_READ_KEY : undefined);
+  const brainWriteToken=env.BDO_SITEMAIL_BRAIN_REVIEW_WRITE_TOKEN;
+  const brainReviewEnabled=env.BDO_SITEMAIL_BRAIN_REVIEW_WRITES_ENABLED==='1' && TOKEN.test(brainWriteToken || '') &&
+    ![token,enc,key,reviewToken].includes(brainWriteToken);
   if (tenant?.id !== 'bestdealon' || !path.isAbsolute(dataDir || '') || !TOKEN.test(token || '') ||
       !validId.test(inboxId) || !/^[a-z0-9][a-z0-9._+-]{0,63}@bestdealon\.app$/.test(address) || !key || !enc || enc === token || key === token) throw new Error('bdo_sitemail_config');
   const ns = path.join(fs.realpathSync(dataDir), 'bdo-sitemail-private-v1');
@@ -112,6 +116,7 @@ function mountBestDealOnPrivate({ env = process.env, dataDir, tenant, bestDealOn
     runnerFetch: denied,
   });
 
+  const brainReview = createBrainReview(kb);
   const agentCapabilities = Object.freeze({ automatic_review:false, send:false, local_review:reviewEnabled && reviewToken !== key });
   const short = (value, n) => (typeof value === 'string' ? value.slice(0,n) : '');
   const activeDraft = id => {
@@ -167,8 +172,9 @@ function mountBestDealOnPrivate({ env = process.env, dataDir, tenant, bestDealOn
     if (req.headers.origin !== undefined || req.headers['sec-fetch-mode'] !== undefined || req.headers['sec-fetch-site'] !== undefined) return reject(403, 'forbidden');
     const p = u.pathname.slice(PREFIX.length);
     const decision = req.method === 'POST' && /^\/agent-inbox\/draft\/(d_[A-Za-z0-9_-]{4,80})\/(review|hold|requeue|approve)$/.exec(p);
-    if (decision && !agentCapabilities.local_review) return reject(404,'not_found');
-    const expectedToken = decision ? reviewToken : token;
+    const brainDecision = req.method === 'POST' && brainReviewPath.exec(p);
+    if ((decision && !agentCapabilities.local_review) || (brainDecision && !brainReviewEnabled)) return reject(404,'not_found');
+    const expectedToken = decision ? reviewToken : brainDecision ? brainWriteToken : token;
     const auth = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization || '');
     if (!auth || !timingSafeEqual(Buffer.from(auth[1]), Buffer.from(expectedToken))) return reject(401, 'unauthorized');
 
@@ -217,6 +223,13 @@ function mountBestDealOnPrivate({ env = process.env, dataDir, tenant, bestDealOn
       }
       if (read && m && (item.test(m[1]) || draft.test(m[1]))) {
         await mailbox.ownerRoute(req, res, '/api/v2/message/' + m[1], u); return true;
+      }
+      if (read && p==='/brain-box/review-controls') {
+        reply(res,200,{review_writes:brainReviewEnabled,knowledge_scope:'private_overlay_only',live_published:false}); return true;
+      }
+      if (brainDecision) {
+        const result=brainReview(brainDecision,await body(req));
+        reply(res,result.ok?(p==='/brain-box/proposals'?201:200):result.status,result); return true;
       }
       if (read && /^\/brain-box\/(?:state|folder|entries|activity|entry\/[a-z0-9-]{1,160}|proposal\/p_[a-f0-9]{12})$/.test(p)) {
         await kb.ownerRoute(req, res, '/kb/api' + p.slice('/brain-box'.length), u); return true;
