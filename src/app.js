@@ -18,6 +18,7 @@ const { createOwner } = require('./owner');
 const { createOwnerApi } = require('./ownerapi'); // Best Deal On Bot extension: per-business read API // owner briefing module: inert unless tenant.owner_briefing.enabled
 const { ADMIN_PATH: BDO_VOICE_ADMIN_PATH, createBdoVoiceAdmin, createProviderKeyCheck } = require('./bdo-voice-admin');
 const { createOps: createBdoOps, P: BDO_OPS_PREFIX } = require('./bdo-ops-read');
+const { mountBdoSiteMail, PREFIX: BDO_SITEMAIL_PREFIX } = require('./bdo-sitemail-host');
 const { createManagedVoice } = require('./bdo-managed-voice');
 const { APPROVAL_PATH: BDO_VOICE_TEST_APPROVAL_PATH, createBdoOwnerTestRoute } = require('./bdo-owner-test-route');
 
@@ -619,9 +620,14 @@ function createApp(d) {
     fetchImpl: d.mailFetch || (d.mode !== 'live' && mailEnv.MAIL_MOCK === '1' ? require('./mail/mock').mockFetch() : globalThis.fetch),
   });
   const bdoOps = createBdoOps(d);
+  const privateSiteMail = mountBdoSiteMail(d, log);
   const handler = async (req, res) => {
     const u = new URL(req.url, 'http://x');
     try {
+      if (u.pathname === BDO_SITEMAIL_PREFIX || u.pathname.startsWith(BDO_SITEMAIL_PREFIX + '/')) {
+        if (privateSiteMail) return await privateSiteMail.route(req, res, u);
+        return json(res, 404, { error:'not_found' });
+      }
       if (u.pathname.startsWith(BDO_OPS_PREFIX)) return await bdoOps.route(req, res, u);
       if (u.pathname === BDO_VOICE_TEST_APPROVAL_PATH) {
         return bdoPilot?.ownerTest ? await bdoPilot.ownerTest.route(req,res) : json(res,404,{error:'not_found'});
@@ -662,7 +668,7 @@ function createApp(d) {
       return json(res, 404, { error: 'not_found' });
     } catch (e) { log('http.error', { path: u.pathname, err: redactSecrets(e.message) }); if (!res.headersSent) json(res, e.status || 500, { error: e.status ? e.message : 'internal_error' }); }
   };
-  return { handler, approvals, calls, owner, smsIdle: () => Promise.all([...smsJobs]) };
+  return { handler, approvals, calls, owner, closePrivateSiteMail:() => privateSiteMail?.close(), smsIdle: () => Promise.all([...smsJobs]) };
 }
 
 function readGaps(f) { try { return require('fs').readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { return []; } }

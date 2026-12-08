@@ -41,7 +41,9 @@ function buildDeps({ mode, env = process.env, tenantsDir, dataDir, log }) {
   const kbReset = (id) => { kbCache.delete(id); shopCache.delete(id); };
   // Curated topic cards ship with the code: kb/curated/<tenant>/*.md (see kb/curated/README.md). Added automatically, no tenant PATCH needed.
   const curatedDirFor = (id) => { const dir = path.join(__dirname, '..', 'kb', 'curated', String(id).replace(/[^a-z0-9_-]/gi, '')); const wiki = path.join(dataDir, 'kb', String(id).replace(/[^a-z0-9_-]/gi, '') + '-wiki'); return [dir, wiki].filter((x) => fs.existsSync(x)); };
-  const kbFor = (t) => { if (!kbCache.has(t.id)) kbCache.set(t.id, new KB({ dirs: [...(t.kb?.dirs || []).map((p) => path.resolve(tenantsDir, p)), ...curatedDirFor(t.id)], allowlist: t.link_allowlist })); return kbCache.get(t.id); };
+  const kbDirsFor = t => [...(t.kb?.dirs || []).map(p => path.resolve(tenantsDir, p)), ...curatedDirFor(t.id)];
+  const kbFor = (t) => { if (!kbCache.has(t.id)) kbCache.set(t.id, new KB({ dirs: kbDirsFor(t), allowlist: t.link_allowlist })); return kbCache.get(t.id); };
+  const bestDealOnCatalog = require('./bdo-sitemail-host').buildBdoCatalog({ tenants, dirsFor:kbDirsFor });
   const liveFetch = createFetch({ timeoutMs: 8000, retries: 2, backoffMs: 50 });
   // grok tool rounds often take >8 s: the SMS brain gets its own 45 s per-request timeout and one retry on 429/5xx (POST marked idempotent).
   const brainFetch = createFetch({ timeoutMs: 45000, retries: 0, backoffMs: 500 });
@@ -86,7 +88,7 @@ function buildDeps({ mode, env = process.env, tenantsDir, dataDir, log }) {
   // Build each tenant's KB index right after boot (~3 s for the full wiki) so the first caller does not wait.
   if (mode === 'live') setTimeout(() => { for (const t of tenants.list()) { try { kbFor(t); } catch { /* logged on use */ } } }, 0).unref();
   return {
-    mode, tenants, secrets, consent, env, kbFor, shopifyFor, smsFor, callControlFor, openRealtime, notify, log: usageLog, dataDir,
+    mode, tenants, secrets, consent, env, kbFor, bestDealOnCatalog, shopifyFor, smsFor, callControlFor, openRealtime, notify, log: usageLog, dataDir,
     readiness, callLog: path.join(dataDir, 'calls.jsonl'),
     callRecords, usage, usageTokens, usageSnapshotFile: path.join(dataDir, 'usage-snapshot.json'),
     newsletterFile: path.join(dataDir, 'newsletter.jsonl'),

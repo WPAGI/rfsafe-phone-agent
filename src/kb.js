@@ -70,4 +70,4 @@ class KB {
   }
 }
 
-module.exports = { KB, tok, norm };
+module.exports = { KB, tok, norm, parse };
