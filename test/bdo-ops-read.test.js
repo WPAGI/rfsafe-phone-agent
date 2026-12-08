@@ -1,6 +1,6 @@
-const fs=require('node:fs'),vm=require('node:vm'),test=require('node:test'),assert=require('node:assert/strict');
+const fs=require('node:fs'),test=require('node:test'),assert=require('node:assert/strict');
 const key='A'.repeat(44);const moduleBox={exports:{}};
-new Function('require','module',fs.readFileSync('bdo-ops-read.js','utf8'))(k=>k==='./owner/summary'?{readJsonl:()=>[{tenant:'bestdealon',question:'Contact me at sample@example.com',channel:'phone'},{tenant:'rfsafe',question:'Do not expose'}]}:k==='./mail/client'?{ReceivedMail:class{},addrDomain:v=>v.split('@')[1]}:require(k),moduleBox);
+new Function('require','module',fs.readFileSync(require.resolve('../src/bdo-ops-read.js'),'utf8'))(k=>k==='./owner/summary'?{readJsonl:()=>[{tenant:'bestdealon',question:'Contact me at sample@example.com',channel:'phone'},{tenant:'rfsafe',question:'Do not expose'}]}:k==='./mail/client'?{ReceivedMail:class{},addrDomain:v=>v.split('@')[1]}:require(k),moduleBox);
 const {createOps}=moduleBox.exports;
 const base={env:{BDO_OPS_READ_KEY:key,BDO_OPS_READ_ENABLED:'1'},tenants:{list:()=>[{id:'bestdealon',brand:{site:'bestdealon.app'}}]},callRecords:{read:()=>[{tenant:'bestdealon',seconds:9,caller:'private'},{tenant:'rfsafe',seconds:10}]},sentMessages:{list:()=>[{tenant:'bestdealon',subject:'Status'},{tenant:'other',subject:'Do not expose'}]},listMail:async()=>({messages:[{to:['sample@bestdealon.app'],subject:'Best Deal On'},{to:['sample@rfsafe.app'],subject:'Do not expose'},{to:['sample@bestdealon.app.invalid'],subject:'Do not expose'}],errors:[]})};
 async function request(ops,view,{method='GET',auth='Bearer '+key,query=''}={}){
