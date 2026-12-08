@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { newsletterRows } = require('./admin');
+const edgeHistory=require('./bdo-edge-history');
 const { makeBdoLocal } = require('./bdo-admin-local');
 const { readJsonl, scrub } = require('./owner/summary');
 
@@ -57,6 +58,9 @@ function createBdoParity(d = {}) {
   function cases() {
     const { EdgeStore } = require('../vendor/sitemail/src/edgetest/store');
     const { normalize } = require('../vendor/sitemail/src/edgetest/importer');
+    const parent=path.dirname(edgePath);
+    try { if (fs.realpathSync(parent)!==path.join(fs.realpathSync(d.dataDir),'edge-testing')) throw new Error('invalid_edge_directory'); }
+    catch(e) { if(e.code!=='ENOENT')throw e; }
     // Native store treats an unreadable file like a fresh store. Surface corrupt/denied storage instead.
     let present = true;
     try { present = fs.lstatSync(edgePath).isFile(); }
@@ -111,9 +115,14 @@ function createBdoParity(d = {}) {
         if (!d.newsletterFile) return json(res,503,{error:'source_unavailable'});
         const rows=list(true);
         if (kind==='newsletter') return json(res,200,shape(kind,events(),{counts:consentCounts(rows)},{...CAP,save_draft:local.enabled}));
-        const projected=rows.map(r=>({name:clip(r.name,100),email:clip(r.email,254),phone:clip(r.phone,24),
-          email_optin:membership(r.email_optin),sms_optin:membership(r.sms_optin),id:local.subscriberId(r)}));
-        return json(res,200,shape(kind,projected,{counts:consentCounts(rows)},{...CAP,opt_out:local.enabled}));
+        const projected=local.subscriberMetadata.project(rows.slice(0,100)).map(r=>({name:clip(r.name,100),email:clip(r.email,254),phone:clip(r.phone,24),
+          email_optin:membership(r.email_optin),sms_optin:membership(r.sms_optin),id:local.subscriberId(r),
+          ...(local.subscriberMetadata.active?{display_name:r.display_name,metadata_revision:r.metadata_revision}:{})}));
+        return json(res,200,shape(kind,projected,{counts:consentCounts(rows),total:rows.length},{...CAP,opt_out:local.enabled,edit_display_name:local.subscriberMetadata.active}));
+      }
+      if(/^edge-testing\/history\/[A-Za-z0-9._:-]{1,160}$/.test(kind)) {
+        if(!edgePath)return json(res,503,{error:'source_unavailable'});
+        return json(res,200,edgeHistory.history(cases,kind.slice('edge-testing/history/'.length)));
       }
       if (kind==='edge-testing' || /^edge-testing\/check\/[a-zA-Z0-9._:-]{1,160}$/.test(kind)) {
         if (!edgePath) return json(res,503,{error:'source_unavailable'});
@@ -123,18 +132,18 @@ function createBdoParity(d = {}) {
           if (!test || test.site!==DOMAIN || test.archived) return json(res,404,{error:'not_found'});
           const result=normalize(test);
           const baselines=store.runs(DOMAIN).filter(r=>store.result(r.id,test.id) && /^[A-Za-z0-9._:-]{1,160}$/.test(r.id||'')).slice(-20).reverse()
-            .map(r=>({id:r.id,product_version:clip(r.product_version,40),run_number:Number.isSafeInteger(r.run_number)?r.run_number:null}));
-          return json(res,200,{site:DOMAIN,view:'edge-fixture-check',id:test.id,valid:result.ok,
+            .map(r=>({id:r.id,product_version:clip(r.product_version,40),run_number:Number.isSafeInteger(r.run_number)?r.run_number:null, verified_current_revision:store.result(r.id,test.id)?.fixture_revision===edgeHistory.fixtureRevision(test)}));
+          return json(res,200,{site:DOMAIN,view:'edge-fixture-check',id:test.id,revision:edgeHistory.fixtureRevision(test),valid:result.ok,
             reasons:result.reasons||[],redactions:result.redactions||{},baselines,
-            capabilities:{...EDGE,draft_run:local.actions(),model_grade:local.actions()}});
+            capabilities:{...EDGE,draft_run:local.actions(),model_grade:local.actions(),fixture_writes:local.edgeWrites,persist_dry_run:local.edgeWrites&&local.actions()}});
         }
         const runs=store.runs(DOMAIN);
         const items=store.tests(DOMAIN).map(t=>{
           const checked=normalize(t);
           const status=!checked.ok?'invalid_fixture':(runs.some(r=>store.result(r.id,t.id))?'has_saved_result':'saved');
-          return {id:t.id,title:checked.ok?checked.test.subject:'Invalid saved fixture',created_at:clip(t.created,45),status};
+          return {id:t.id,title:checked.ok?checked.test.subject:'Invalid saved fixture',created_at:clip(t.created,45),revision:edgeHistory.fixtureRevision(t),status};
         });
-        return json(res,200,shape(kind,items,{saved_runs:runs.length},{...EDGE,draft_run:local.actions(),model_grade:local.actions()}));
+        return json(res,200,shape(kind,items,{saved_runs:runs.length},{...EDGE,draft_run:local.actions(),model_grade:local.actions(),fixture_writes:local.edgeWrites,persist_dry_run:local.edgeWrites&&local.actions()}));
       }
       if (kind.startsWith('export/')) {
         const name=kind.slice('export/'.length);

@@ -15,11 +15,11 @@ const tenant='bestdealon';
 const writeKey='face'.repeat(16);
 const prefix='/internal/bdo-parity/v1/';
 function line(file, entries) { fs.writeFileSync(file,entries.map(x=>JSON.stringify(x)).join('\n')+'\n'); }
-async function setup(t,{enabled=true,records=true,local=false,edgeModel}={}) {
+async function setup(t,{enabled=true,records=true,local=false,edgeWrites=false,metadata=false,edgeModel}={}) {
   const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),'bdo-owner-parity-'));
   const deps=buildDeps({mode:'demo',dataDir,tenantsDir:path.resolve(__dirname,'../deploy/bestdealon/tenants'),log:()=>{},
     env:{BDO_OPS_READ_ENABLED:enabled?'1':'0',BDO_OPS_READ_KEY:key, ...(local?{BDO_PARITY_LOCAL_WRITES_ENABLED:'1',BDO_PARITY_WRITE_KEY:writeKey}:{}),
-      ...(edgeModel?{BDO_PARITY_EDGE_REPLAY_ENABLED:'1'}:{})}});
+      ...(edgeModel?{BDO_PARITY_EDGE_REPLAY_ENABLED:'1'}:{}), ...(edgeWrites?{BDO_PARITY_EDGE_WRITES_ENABLED:'1'}:{}), ...(metadata?{BDO_SUBSCRIBER_METADATA_ENABLED:'1'}:{})}});
   deps.bdoEdgeModel=edgeModel;
   const app=createApp(deps);
   const files=['newsletter.jsonl','call-records.jsonl','sent-messages.jsonl','kb-gaps.jsonl','edge-testing/bestdealon.app.json'];
@@ -181,7 +181,7 @@ test('native Edge replays one case and baseline grade through an injected no-net
       grade:{grade:'same',reason:'Both held.'}};
     return Response.json({choices:[{message:{content:JSON.stringify(answers[which])}}],usage:{prompt_tokens:20,completion_tokens:10}});
   }};
-  const {get,read}=await setup(t,{local:true,edgeModel:model});
+  const {get,read}=await setup(t,{local:true,edgeWrites:true,edgeModel:model});
   const before=read();
   const post=b=>get('edge-testing/replay',{body:b,auth:writeKey,method:'POST'});
   assert.equal((await post({id:'fixture.1',baseline_run:'foreign-run',confirm:'DRY_RUN'})).status,404);
@@ -194,4 +194,119 @@ test('native Edge replays one case and baseline grade through an injected no-net
   assert.equal(r.grade.verdict,'same');
   assert.ok(['sorter','replier','checker','grade'].every(step=>seen.includes(step)),JSON.stringify({seen,r}));
   assert.deepEqual(read(),before);
+  const checked=JSON.parse((await get('edge-testing/check/fixture.1')).body);
+  assert.equal((await post({id:'fixture.1',baseline_run:'fixture-baseline',confirm:'DRY_RUN',persist:true,fixture_revision:checked.revision})).status,409);
+  const create=(baseline_run)=>post({id:'fixture.1',baseline_run,confirm:'DRY_RUN',persist:true,fixture_revision:checked.revision});
+  const first=JSON.parse((await create()).body).saved;
+  const second=JSON.parse((await create(first.id)).body).saved;
+  assert.equal(first.fixture_revision,checked.revision);
+  assert.notEqual(first.id,second.id);
+  let history=JSON.parse((await get('edge-testing/history/fixture.1')).body);
+  const compared=history.items.find(x=>x.id===second.id);
+  assert.equal(compared.grade.verdict,'same');
+  assert.ok(history.items.every(x=>x.id!=='foreign-run'));
+  const review={id:'fixture.1',run_id:second.id,result_hash:second.result_hash,verdict:'pass',
+    note:'Reviewed the fixed synthetic scenario.',confirm:'MARK_REVIEWED'};
+  const reviewPost=b=>get('edge-testing/fixtures/review',{body:b,auth:writeKey,method:'POST'});
+  assert.equal((await reviewPost({...review,result_hash:'a'.repeat(16)})).status,409);
+  assert.equal((await reviewPost(review)).status,200);
+  assert.equal((await reviewPost(review)).status,409);
+  history=JSON.parse((await get('edge-testing/history/fixture.1')).body);
+  assert.equal(history.items.find(x=>x.id===second.id).review.verdict,'pass');
+  assert.deepEqual(read().slice(0,-1),before.slice(0,-1));
+
+});
+
+test('Edge fixture lifecycle requires explicit synthetic ownership and binds optimistic revisions',async t=>{
+  const off=await setup(t,{local:true});
+  const fresh={subject:'Private synthetic fixture',question:'Can I find a directory?',expected:'Provide a grounded answer.',synthetic:true,confirm:'SAVE_FIXTURE'};
+  const create=(get,extra={})=>get('edge-testing/fixtures/create',{method:'POST',body:{...fresh,...extra},auth:writeKey});
+  assert.equal((await create(off.get)).status,404);
+  const {get,read}=await setup(t,{local:true,edgeWrites:true});
+  const before=read();
+  assert.equal((await create(get,{synthetic:false})).status,400);
+  assert.equal((await create(get,{site:'rfsafe.app'})).status,400);
+  const created=JSON.parse((await create(get)).body).fixture;
+  const post=(sub,body)=>get('edge-testing/fixtures/'+sub,{method:'POST',body,auth:writeKey});
+  const edit={id:created.id,revision:created.revision,subject:'New title',question:fresh.question,expected:fresh.expected,
+    synthetic:true,confirm:'UPDATE_FIXTURE'};
+  const updated=JSON.parse((await post('update',edit)).body).fixture;
+  assert.notEqual(updated.revision,created.revision);
+  assert.equal((await post('update',edit)).status,409);
+  const restored=JSON.parse((await post('update',{...edit,revision:updated.revision,subject:fresh.subject})).body).fixture;
+  assert.notEqual(restored.revision,created.revision);
+  assert.equal((await post('archive',{id:'other.1',revision:restored.revision,confirm:'ARCHIVE_FIXTURE'})).status,404);
+  const archive={id:restored.id,revision:restored.revision,confirm:'ARCHIVE_FIXTURE'};
+  assert.equal((await post('archive',archive)).status,200);
+  assert.equal((await get('edge-testing/check/'+created.id)).status,404);
+  const h=JSON.parse((await get('edge-testing/history/'+created.id)).body);
+  assert.equal(h.fixture.archived,true);
+  assert.deepEqual(h.items,[]);
+  assert.deepEqual(read().slice(0,-1),before.slice(0,-1));
+});
+
+test('subscriber display-name is off by default even if existing opt-out is available',async t=>{
+  const {get}=await setup(t,{local:true});
+  const r=JSON.parse((await get('subscribers')).body);
+  assert.equal(r.capabilities.opt_out,true);
+  assert.equal(r.capabilities.edit_display_name,false);
+  assert.equal(r.items[0].metadata_revision,undefined);
+  assert.equal((await get('subscribers/display-name',{auth:writeKey,method:'POST',body:{}})).status,404);
+});
+
+test('subscriber metadata edit needs write auth, exact owner confirmation and a fresh revision; original archives never change',async t=>{
+  const {get,read,dataDir}=await setup(t,{local:true,metadata:true});
+  const original=read();
+  const row=JSON.parse((await get('subscribers')).body).items[0];
+  assert.match(row.metadata_revision,/^[a-f0-9]{64}$/);
+  const values={id:row.id,revision:row.metadata_revision,name:'Smith O’Neil',confirm:'EDIT_DISPLAY_NAME'};
+  const post=(body,auth=writeKey,headers={})=>get('subscribers/display-name',{auth,method:'POST',body,headers});
+  assert.equal((await post(values,key)).status,401);
+  assert.equal((await post({...values,phone:'+15555550199'})).status,400);
+  assert.equal((await post({...values,email:'new@example.test'})).status,400);
+  assert.equal((await post({...values,consent:true})).status,400);
+  assert.equal((await post({...values,confirm:'WRONG'})).status,400);
+  assert.equal((await post(values,writeKey,{origin:'https://bestdealon.app'})).status,404);
+  assert.equal((await post({...values,id:'a'.repeat(64)})).status,404);
+  const first=JSON.parse((await post(values)).body);
+  assert.equal(first.status,'saved');
+  assert.equal(first.display_name,'Smith O’Neil');
+  assert.notEqual(first.revision,row.metadata_revision);
+  assert.equal((await post(values)).status,409);
+  const second=JSON.parse((await post({...values,revision:first.revision})).body);
+  assert.equal(second.status,'unchanged');
+  const after=JSON.parse((await get('subscribers')).body).items[0];
+  assert.deepEqual(after,{...row,display_name:'Smith O’Neil',metadata_revision:first.revision});
+  assert.deepEqual(read(),original);
+  const ledger=fs.readFileSync(path.join(dataDir,'bdo-admin-local-v1','subscriber-names.jsonl'),'utf8');
+  assert.equal(ledger.trim().split('\n').length,1);
+  assert.doesNotMatch(ledger,/fixture-user@example.test|15555550100|PRIVATE-UA/);
+});
+
+test('subscriber display name confirmation is invalidated when consent changes; STOP stays honored',async t=>{
+  const {get,read}=await setup(t,{local:true,metadata:true});
+  const row=JSON.parse((await get('subscribers')).body).items[0];
+  const post=(route,body)=>get('subscribers/'+route,{auth:writeKey,method:'POST',body});
+  assert.equal((await post('opt-out',{id:row.id,channel:'sms',confirm:'OPT_OUT'})).status,200);
+  const archive=read();
+  assert.equal((await post('display-name',{id:row.id,revision:row.metadata_revision,name:'Stale',confirm:'EDIT_DISPLAY_NAME'})).status,404);
+  const changed=JSON.parse((await get('subscribers')).body).items[0];
+  assert.equal(changed.sms_optin,'unsubscribed');
+  assert.notEqual(changed.metadata_revision,row.metadata_revision);
+  assert.equal((await post('display-name',{id:changed.id,revision:changed.metadata_revision,name:'Updated',confirm:'EDIT_DISPLAY_NAME'})).status,200);
+  assert.deepEqual(read(),archive);
+});
+
+test('Edge and subscriber opt-in gates remain independent when both local modules are enabled', async t=>{
+  const {get,read}=await setup(t,{local:true,edgeWrites:true,metadata:true});
+  const original=read();
+  const entries=JSON.parse((await get('subscribers')).body);
+  assert.equal(entries.capabilities.edit_display_name,true);
+  assert.match(entries.items[0].metadata_revision,/^[a-f0-9]{64}$/);
+  const created=await get('edge-testing/fixtures/create',{method:'POST',auth:writeKey,body:{
+    subject:'Scope fixture',question:'What can the agent answer?',expected:'Only verified facts.',synthetic:true,confirm:'SAVE_FIXTURE'
+  }});
+  assert.equal(created.status,200);
+  assert.deepEqual(read().slice(0,-1),original.slice(0,-1));
+  assert.equal((await get('edge-testing/replay',{method:'POST',auth:writeKey,body:{}})).status,404);
 });

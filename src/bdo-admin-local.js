@@ -5,6 +5,8 @@ const path=require('node:path');
 const {createHash,createHmac,randomBytes,timingSafeEqual}=require('node:crypto');
 const {Subscribers}=require('./subscribers');
 const {newsletterRows}=require('./admin');
+const edgeHistory=require('./bdo-edge-history');
+const {createSubscriberMetadata}=require('./bdo-subscriber-metadata');
 
 const SITE='bestdealon.app', TENANT='bestdealon';
 const HEX=/^[a-f0-9]{64}$/, CASE=/^[A-Za-z0-9._:-]{1,160}$/;
@@ -30,11 +32,15 @@ function makeBdoLocal(d) {
   const writeKey=d.env?.BDO_PARITY_WRITE_KEY;
   const enabled=d.env?.BDO_PARITY_LOCAL_WRITES_ENABLED==='1' && HEX.test(writeKey||'') &&
     writeKey!==d.env.BDO_OPS_READ_KEY && path.isAbsolute(d.dataDir||'');
+  const edgeWrites=enabled && d.env.BDO_PARITY_EDGE_WRITES_ENABLED==='1';
   const actions = () => enabled && d.env.BDO_PARITY_EDGE_REPLAY_ENABLED==='1' && typeof d.bdoEdgeModel?.fetch==='function' &&
     d.bdoEdgeModel.tenant===TENANT && typeof d.bdoEdgeModel.model==='string' && typeof d.bdoEdgeModel.definitions==='function';
   const tag=(key, stamp)=>createHmac('sha256',writeKey).update(JSON.stringify([key,stamp])).digest('hex');
   const fingerprint=r=>[r.email_optin,r.sms_optin,r.confirmed_at,r.unsubscribed_at,r.sms_requested_at,r.sms_confirmed_at,r.sms_stopped_at];
   const subscriberId=r=>enabled?tag([r.tenant,String(r.email||'').trim().toLowerCase(),r.phone||''].join('|'),fingerprint(r)):undefined;
+
+  const subscriberMetadata=createSubscriberMetadata(d,{enabled,writeKey,subscriberId,
+    list:()=>newsletterRows(d.newsletterFile,{all:true,tenant:TENANT})});
 
   function getDraftPath() {
     if(!enabled)throw fault(404,'not_found');
@@ -98,11 +104,15 @@ function makeBdoLocal(d) {
   let running=false;
   async function dryRun(b, cases, tenant) {
     if(!actions())throw fault(404,'not_found');
-    if(!exact(b,['id','baseline_run','confirm'])||b.confirm!=='DRY_RUN'||(typeof b.id!=='string'||!CASE.test(b.id))||(b.baseline_run!=null&&(typeof b.baseline_run!=='string'||!CASE.test(b.baseline_run))))throw fault(400,'invalid_action');
+    if(!exact(b,['id','baseline_run','confirm','persist','fixture_revision'])||b.confirm!=='DRY_RUN'||(typeof b.id!=='string'||!CASE.test(b.id))||(b.baseline_run!=null&&(typeof b.baseline_run!=='string'||!CASE.test(b.baseline_run))))throw fault(400,'invalid_action');
+    if (b.persist!==undefined && typeof b.persist!=='boolean')throw fault(400,'invalid_action');
+    if (b.persist && (!edgeWrites || !edgeHistory.check(b,'fixture_revision')))throw fault(403,'persist_not_available');
     if(running)throw fault(409,'run_in_progress');
     const {store,normalize}=cases();
     const t=store.test(b.id);
     if(!t||t.site!==SITE||t.archived)throw fault(404,'not_found');
+    if (b.persist && edgeHistory.fixtureRevision(t)!==b.fixture_revision)throw fault(409,'stale_fixture');
+    const startedAt=now();
     const validated=normalize(t);
     if(!validated.ok)throw fault(400,'invalid_fixture');
     let baseline=null;
@@ -110,6 +120,7 @@ function makeBdoLocal(d) {
       const run=store.run(b.baseline_run);
       const result=run && run.site===SITE && store.result(run.id,t.id);
       if(!result)throw fault(404,'not_found');
+      if (b.persist && result.fixture_revision!==edgeHistory.fixtureRevision(t))throw fault(409,'baseline_revision_unverified');
       baseline={run,result};
     }
 
@@ -151,7 +162,8 @@ function makeBdoLocal(d) {
         grade=await gradePair({fetchImpl:guarded,key,model:transport.model,test:validated.test,
           a:baselineSafe,b:replay,aLabel:'Saved Best Deal On baseline',bLabel:'Current dry run',timeoutMs:5000});
       }
-      return {ok:true,dry_run:true,delivery:'none',id:t.id,model_requests:modelRequests,
+      const saved=b.persist?edgeHistory.persistReplay(cases,t,replay,grade,baseline,startedAt):null;
+      return {ok:true,dry_run:true,delivery:'none',id:t.id,model_requests:modelRequests,...(saved?{saved}:{}),
         result:{disposition:replay.disposition,reply:clip(replay.reply,20000),checker_verdict:replay.checker_verdict,
           would_send_count:replay.would_send_count,timed_out:replay.timed_out,steps:replay.steps || []},
         grade:grade&&{verdict:grade.grade,reason:grade.reason}};
@@ -164,10 +176,15 @@ function makeBdoLocal(d) {
     if(typeof auth!=='string'||auth.length>120||!eq(auth,'Bearer '+writeKey))throw fault(401,'unauthorized');
     const b=await payload(req);
     if(kind==='subscribers/opt-out')return optOut(b);
+    if(kind==='subscribers/display-name')return subscriberMetadata.rename(b);
     if(/^newsletter\/drafts(?:\/[a-f0-9]{32}(?:\/archive)?)?$/.test(kind))return saveDraft(kind,b);
+    if(edgeHistory.commands.has(kind)) {
+      if(!edgeWrites)throw fault(404,'not_found');
+      return edgeHistory.edit(kind,b,cases);
+    }
     if(kind==='edge-testing/replay')return dryRun(b,cases,tenant);
     throw fault(404,'not_found');
   }
-  return {enabled,actions,subscriberId,drafts:()=>drafts().map(draftRow),route};
+  return {enabled,actions,edgeWrites,subscriberId,subscriberMetadata,drafts:()=>drafts().map(draftRow),route};
 }
 module.exports={makeBdoLocal};
