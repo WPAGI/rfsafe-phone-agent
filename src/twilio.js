@@ -65,7 +65,7 @@ class TwilioRest {
     // A2P 10DLC: send through the Messaging Service (registered campaign) when one is set; otherwise From.
     const form = new URLSearchParams(messagingServiceSid ? { MessagingServiceSid: messagingServiceSid, To: to, Body: body } : { From: from, To: to, Body: body }); if (statusCallback) form.set('StatusCallback', statusCallback);
     const r = await this.fetch(`https://api.twilio.com/2010-04-01/Accounts/${this.sid}/Messages.json`, { method: 'POST', headers: { authorization: 'Basic ' + Buffer.from(this.user + ':' + this.tok).toString('base64'), 'content-type': 'application/x-www-form-urlencoded' }, body: form });
-    const j = await r.json(); if (!r.ok) throw new Error('twilio ' + r.status + ' ' + (j.code || '')); return { sid: j.sid };
+    const j = await r.json(); if (!r.ok) throw new Error('twilio ' + r.status + ' ' + (j.code || '')); return { sid: j.sid, status: j.status };
   }
   // Read-only: E.164 numbers in a Messaging Service's sender pool.
   async senderPool(messagingServiceSid) {

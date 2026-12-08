@@ -78,6 +78,22 @@ class Newsletter {
   }
   stopSms(tenant, phone) { if (this.smsState(tenant, phone).status !== 'none') this.append({ kind: 'sms_stopped', tenant, phone }); }
   linkPhone({ tenant, email, phone, call }) { if (email && phone) this.append({ kind: 'link', tenant, email: String(email).toLowerCase(), phone, call: call || null }); }
+  emailConsentState(tenant, email) {
+    const e=String(email||'').trim().toLowerCase();
+    if(!e || !this.file)return 'unavailable';
+    let lines;
+    try { lines=fs.readFileSync(this.file,'utf8').split('\n').filter(Boolean); }
+    catch(err) { return err.code==='ENOENT'?'none':'unavailable'; }
+    let state='none';
+    for(const line of lines) {
+      let r; try{r=JSON.parse(line);}catch{return 'unavailable';}
+      if(r?.tenant===tenant && String(r.email||'').trim().toLowerCase()===e){
+        if(r.kind==='unsubscribed')state='unsubscribed';
+        else if(r.kind==='confirmed')state='subscribed';
+      }
+    }
+    return state;
+  }
   isSubscriber(tenant, email) {
     const e = String(email || '').trim().toLowerCase(); if (!e) return false;
     return this.subscribers().some((s) => s.tenant === tenant && String(s.email || '').trim().toLowerCase() === e);

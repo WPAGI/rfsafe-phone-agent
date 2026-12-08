@@ -53,7 +53,7 @@ function createApp(d) {
   // Best Deal On Verify by call + inbound claims (src/bdoverify.js). Flags default OFF; tenant bestdealon only.
   const bdo = require('./bdoverify');
   const bdoSite = d.bdoSite || new bdo.BdoSite({ url: (d.env || {}).BDO_SITE_URL, secret: (d.env || {}).BDO_CALLBOT_SHARED_SECRET });
-  const toolsFor = (t, callControl, { ownerTest = false } = {}) => new Tools(t, { kbFor: d.kbFor, shopifyFor: d.shopifyFor, smsFor: d.smsFor, consent: d.consent, callControl: callControl || d.callControlFor(t), notify, approvals, log, now, rateLimit: d.rateLimit, websiteFetch: d.websiteFetch, sarFor: d.sarFor, emailFor: d.emailFor, emailLogFile: d.emailLogFile, sentMessages: d.sentMessages, kbGapFile: d.kbGapFile, newsletter: ownerTest ? null : d.newsletter, env: d.env || {}, bdoSite });
+  const toolsFor = (t, callControl) => new Tools(t, { kbFor: d.kbFor, shopifyFor: d.shopifyFor, smsFor: d.smsFor, consent: d.consent, callControl: callControl || d.callControlFor(t), notify, approvals, log, now, rateLimit: d.rateLimit, websiteFetch: d.websiteFetch, sarFor: d.sarFor, emailFor: d.emailFor, emailLogFile: d.emailLogFile, sentMessages: d.sentMessages, kbGapFile: d.kbGapFile, newsletter: d.newsletter, env: d.env || {}, bdoSite });
   const sec = (t, name) => resolveSecret(t, name, { env: d.env, store: d.secrets });
   const bdoVoiceEnv = d.env || {};
   const bdoVoiceTenant = d.tenants.get?.('bestdealon');
@@ -190,7 +190,10 @@ function createApp(d) {
       managedRouteForCall: managedBdoRouting ? params => managedBdoVoice?.routeForCall(params) : undefined,
       safeFallback: voiceTwiml,
     });
-    const ownerTest = managedBdoRouting && bdoVoiceAdmin && managedBdoVoice?.verifyOpenAi
+    const verifiedOwnerTestPath = d.mode === 'live' && (managedBdoRouting
+      ? !!(bdoVoiceAdmin && managedBdoVoice?.verifyOpenAi)
+      : setup.openAiReady && setup.providerFor() === 'openai');
+    const ownerTest = verifiedOwnerTestPath
       ? createBdoOwnerTestRoute({ enabled: bdoVoiceEnv.BDO_VOICE_OWNER_SEND_TEST_ENABLED === '1',
         ownerCaller:bdoVoiceEnv.BDO_OWNER_TEST_CALLER, emailRecipient:bdoVoiceEnv.BDO_OWNER_TEST_EMAIL,
         authToken:bdoVoiceEnv.BDO_VOICE_SITE_LINK_TOKEN ?? bdoVoiceEnv.BDO_VOICE_ADMIN_TOKEN, clock:d.clock }) : null;
@@ -199,7 +202,7 @@ function createApp(d) {
       apiKey: managedBdoRouting ? undefined : setup.key, keyFromAuthorization:managedBdoRouting,
       verifyWebhook: managedBdoRouting ? managedBdoVoice?.verifyOpenAi : setup.verifyWebhook,
       authorizeIncoming: managedBdoRouting ? (data, { callId }) => managedBdoVoice?.bindIncoming('openai', data, callId).auth : setup.authorizeIncoming,
-      clock:d.clock,
+      clock:d.clock, fetchImpl:d.bdoOpenAiFetch, openSocket:d.bdoOpenAiSocket,
       prepareCall: async ({ caller, tenant }, { callId }) => {
         const afterHours = !inHours(tenant.hours, now());
         const known = knownCallerFor(tenant, caller);
@@ -209,12 +212,17 @@ function createApp(d) {
           ? (returning?.firstName ? `Hi ${returning.firstName}, how can I help you?` : known.greeting || `Hi ${known.name}, how can I help you?`)
           : returning ? welcomeBack(returning, tenant) : tenant.disclosure.replace('{name}', tenant.name);
         const callControl = { refer: async () => ({ ok: false }), hangup: async () => ({ ok: false }) };
-        const testSetup = ownerTest?.forCall({ tenant, caller, callId,
-          deliveryTools: toolsFor(tenant, callControl, { ownerTest:true }), emailReady:typeof d.emailFor === 'function' });
+        const deliveryTools=ownerTest && require('./bdo-owner-test-dispatch').createBdoTestDispatch({
+          tenant, caller, callId, ownerPhone:bdoVoiceEnv.BDO_OWNER_TEST_CALLER, ownerEmail:bdoVoiceEnv.BDO_OWNER_TEST_EMAIL,
+          deps:{...d,log},
+        });
+        const testSetup = ownerTest?.forCall({ tenant, caller, callId, deliveryTools,
+          smsReady:d.bdoOwnerDeliveryReady?.(tenant,'sms')===true,
+          emailReady:d.bdoOwnerDeliveryReady?.(tenant,'email')===true });
         const instructions = buildInstructions(tenant, { afterHours, callerLast4: last4(caller), known, returning })
           + '\nThis is an inbound test. Do not take a message, transfer, place an order, change records, or offer to enroll anyone in a newsletter.'
           + (testSetup
-            ? ' If the caller requests a test text or email, use only the corresponding send_owner_test tool after separate approval in authenticated Admin. Do not ask for phone numbers or addresses. Say it was sent only if the tool reports sent:true, and never claim arrival.'
+            ? ' If the caller requests a test text or email, use only the corresponding send_owner_test tool after separate approval in authenticated Admin. Do not ask for phone numbers or addresses. If the tool reports sent:true, say the provider accepted it and that arrival is not confirmed. Otherwise say the send was not confirmed.'
             : ' Lookup only: do not offer or claim to send a text or email. Say these actions are unavailable in this test if asked.');
         return { afterHours, instructions, voice: 'marin', greeting, ...testSetup,
           tools: readOnlyPilotTools(owner.wrapTools(tenant, caller, toolsFor(tenant, callControl))),

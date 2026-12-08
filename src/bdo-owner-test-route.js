@@ -45,10 +45,10 @@ function createBdoOwnerTestRoute({ enabled, ownerCaller, emailRecipient, authTok
     return active;
   }
 
-  function forCall({ tenant, caller, callId, deliveryTools, emailReady }) {
+  function forCall({ tenant, caller, callId, deliveryTools, smsReady = true, emailReady }) {
     if (tenant?.id !== 'bestdealon' || caller !== ownerCaller || !deliveryTools) return null;
     const channels = [];
-    if (tenant.sms_enabled === true && !(tenant.approval_mode && !tenant.instant_link_reply)) channels.push('sms');
+    if (smsReady === true && tenant.sms_enabled === true && !(tenant.approval_mode && !tenant.instant_link_reply)) channels.push('sms');
     if (tenant.email_enabled === true && emailReady === true) channels.push('email');
     if (!channels.length) return null;
     const scope = Object.freeze({tenantId:tenant.id, caller, callId});
@@ -58,10 +58,14 @@ function createBdoOwnerTestRoute({ enabled, ownerCaller, emailRecipient, authTok
         consumeApproval: proof => {
           if (!live || current() !== live || !live.channels.includes(proof.channel)) return null;
           return ledger.consumeApproval(proof);
+        },
+        noteResult(channel,result) {
+          if(live && current()===live && live.status[channel]==='approved' && ['provider_accepted','unconfirmed'].includes(result))
+            live.status[channel]=result;
         }},
       onReady() {
         if (current() || !ledger.registerCall(scope)) return;
-        live = {scope, channels, publicId:randomBytes(16).toString('hex'), until:clock()+TTL};
+        live = {scope, channels,status:Object.fromEntries(channels.map(c=>[c,'awaiting_approval'])), publicId:randomBytes(16).toString('hex'), until:clock()+TTL};
         active = live;
       },
       onEnd() {
@@ -78,13 +82,13 @@ function createBdoOwnerTestRoute({ enabled, ownerCaller, emailRecipient, authTok
     const header = req.headers.authorization;
     const match = typeof header === 'string' && /^Bearer ([0-9a-f]{64})$/.exec(header);
     if (!match || !timingSafeEqual(expected, Buffer.from(match[1], 'hex'))) return notFound(res);
-    if (Object.hasOwn(req.headers,'origin') || Object.hasOwn(req.headers,'sec-fetch-mode')) {
+    if (Object.hasOwn(req.headers,'origin') || Object.hasOwn(req.headers,'sec-fetch-mode') || Object.hasOwn(req.headers,'sec-fetch-site')) {
       return json(res,403,{error:'forbidden'});
     }
     if (req.method === 'GET') {
       const session = current();
       if (!session) return json(res,200,{status:'none',callId:null,channels:[]});
-      return json(res,200,{status:'active',callId:session.publicId,channels:session.channels,
+      return json(res,200,{status:'active',callId:session.publicId,channels:session.channels,delivery:{...session.status},
         destinations:Object.fromEntries(session.channels.map(c => [c,c === 'sms' ? '•••• ' + ownerCaller.slice(-4) : '••••@••••']))});
     }
     if (req.method !== 'POST') return json(res,405,{error:'method_not_allowed'});
@@ -95,6 +99,7 @@ function createBdoOwnerTestRoute({ enabled, ownerCaller, emailRecipient, authTok
     if (!session || command.callId !== session.publicId ||
         command.channels.some(c => !session.channels.includes(c)) ||
         !ledger.approve(session.scope,command.channels)) return json(res,409,{error:'approval_unavailable'});
+    for(const channel of command.channels) session.status[channel]='approved';
     return json(res,200,{ok:true});
   }
   return { forCall, route };

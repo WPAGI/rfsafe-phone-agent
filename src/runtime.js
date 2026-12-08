@@ -94,6 +94,13 @@ function buildDeps({ mode, env = process.env, tenantsDir, dataDir, log }) {
     newsletterFile: path.join(dataDir, 'newsletter.jsonl'),
     adminAuth: new (require('./admin').AdminAuth)({ secret: require('./admin').adminSecret(env), email: env.ADMIN_LOGIN_EMAIL }),
     rateLimit: new SmsRateLimit({ file: path.join(dataDir, 'sms-rate.json') }),
+    bdoOwnerDeliveryReady:(t,channel)=>{
+      if(mode!=='live' || t?.id!=='bestdealon')return false;
+      if(channel==='email')return !!liveEmail?.key;
+      if(channel!=='sms')return false;
+      const transport=smsFor(t);
+      return /^AC[a-f0-9]{32}$/i.test(transport.sid||'') && !!transport.user && !!transport.tok;
+    },
     websiteFetch: mode === 'live' ? liveFetch : null, kbReset, emailFor, emailLogFile: path.join(dataDir, 'email.jsonl'), sentMessages, kbGapFile: path.join(dataDir, 'kb-gaps.jsonl'), channelLogFile: path.join(dataDir, 'channel-changes.jsonl'), kbBundleDir: path.join(dataDir, 'kb'),
     newsletter: (() => { const { Newsletter, deriveSecret } = require('./newsletter'); return new Newsletter({ secret: deriveSecret(env), file: path.join(dataDir, 'newsletter.jsonl'), baseUrl: env.PUBLIC_BASE_URL || 'https://callbots.org' }); })(),
     sarFor: (() => { const c = new SarCatalog({ fetchImpl: mode === 'live' ? liveFetch : mocks.mockSarFetch() }); return () => c; })(),

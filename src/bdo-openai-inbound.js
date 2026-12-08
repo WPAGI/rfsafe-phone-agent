@@ -67,6 +67,7 @@ function restrictPilotTools(tools, policy, auth, id, clock) {
         return SEND_NOT_AVAILABLE();
       }
       busy.add(channel);
+      let resultStatus=null;
       try {
         const recipient = channel === 'sms' ? sms : email;
         const scope = Object.freeze({ tenantId: auth.tenant.id, callId: id, caller, channel, recipient });
@@ -79,6 +80,7 @@ function restrictPilotTools(tools, policy, auth, id, clock) {
             || approval.expiresAt - approval.approvedAt > APPROVAL_WINDOW_MS || ctx.closed) return SEND_NOT_AVAILABLE();
 
         attempted.add(channel); // one attempt, even if delivery outcome is ambiguous
+        resultStatus='unconfirmed';
         // deliveryTools is a dedicated instance of the existing handlers configured
         // without newsletter effects. No unapproved model-supplied payload is forwarded.
         const transport = policy.deliveryTools.ctxCall(ctx);
@@ -91,11 +93,12 @@ function restrictPilotTools(tools, policy, auth, id, clock) {
         const sent = channel === 'sms'
           ? await transport.run('send_link_sms', { url: TEST_URL, news_optin: false })
           : await transport.run('send_email', { urls: [TEST_URL], topic: 'Best Deal On owner test', newsletter_optin: false });
-        if (sent?.ok === true && sent?.sent === true) return { ok: true, sent: true };
+        if (sent?.ok === true && sent?.sent === true) { resultStatus='provider_accepted'; return { ok: true, sent: true }; }
         return { ok: false, sent: false, error: 'owner_test_delivery_unconfirmed' };
       } catch {
         return { ok: false, sent: false, error: 'owner_test_delivery_unconfirmed' };
       } finally {
+        if(resultStatus)try{ policy.noteResult?.(channel,resultStatus); }catch{}
         busy.delete(channel);
       }
     } }),

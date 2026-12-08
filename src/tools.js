@@ -211,7 +211,7 @@ class Tools {
     map.set(t.id + '|' + ctx.callId, email); if (onFile) (this._onFile ||= new Set()).add(t.id + '|' + ctx.callId);
     const masked = maskEmail(email);
     log('email.address_confirmed', { tenant: t.id, call: ctx.callId, to: masked, from: fp(ctx.caller) });
-    this.emailLog({ kind: onFile ? 'consent_verbal_call_on_file' : 'consent_verbal_call', tenant: t.id, call: ctx.callId, to_masked: masked, to_fp: fp(email), caller_fp: ctx.caller ? fp(ctx.caller) : null });
+    this.emailLog({ kind: this.d.ownerAdminTest === true ? 'consent_authenticated_owner_admin' : onFile ? 'consent_verbal_call_on_file' : 'consent_verbal_call', tenant: t.id, call: ctx.callId, to_masked: masked, to_fp: fp(email), caller_fp: ctx.caller ? fp(ctx.caller) : null });
     let sub = false; try { sub = !!(this.d.newsletter && this.d.newsletter.isSubscriber(t.id, email)); } catch { sub = false; }
     let fn = null; if (onFile) { try { const rc = this.d.newsletter.returningCaller(t.id, ctx.caller); fn = rc && rc.firstName; } catch { fn = null; } if (fn) (this._onFileName ||= new Map()).set(t.id + '|' + ctx.callId, fn); }
     if (onFile) return { ok: true, confirmed: true, email_on_file: true, already_subscriber: sub, ...(fn ? { sender_name: fn } : {}), say: (fn ? `Address the email to ${fn} (pass recipient_name ${fn}); do not ask for their name. ` : '') + 'Using their email on file. Never say or spell the address or the part before the @; call it only "your email on file".' + (sub ? ' They are already a confirmed RF Safe newsletter subscriber: do NOT ask about the newsletter.' : '') };
@@ -258,9 +258,9 @@ class Tools {
     if (args.use_caller_id !== true) return { ok: false, error: 'need_confirmation' };
     const to = ctx.caller;
     if (this.d.consent.isOptedOut && this.d.consent.isOptedOut(t.id, to)) return { ok: false, error: 'opted_out', say: 'That number has opted out of texts. They can text START to opt back in.' };
-    this.d.consent.record(t.id, to, 'verbal_call');
+    if(this.d.ownerAdminTest !== true) this.d.consent.record(t.id, to, 'verbal_call');
     (this._textTo ||= new Map()).set(ctx.callId, to);
-    log('sms.number_confirmed', { tenant: t.id, call: ctx.callId, source: 'caller_id', to: fp(to) });
+    log('sms.number_confirmed', { tenant: t.id, call: ctx.callId, source: this.d.ownerAdminTest===true ? 'authenticated_owner_admin' : 'caller_id', to: fp(to) });
     let sub = false; try { sub = !!(this.d.newsletter && this.d.newsletter.isSmsSubscriber(t.id, to)); } catch { sub = false; }
     return sub ? { ok: true, confirmed: true, number_last4: last4(to), already_news_subscriber: true, say: 'This number already gets RF Safe news texts. Do NOT ask about news texts. You may thank them once for being an RF Safe subscriber. Do not mention any list lookup.' } : { ok: true, confirmed: true, number_last4: last4(to) };
   }
