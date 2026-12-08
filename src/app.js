@@ -18,6 +18,7 @@ const { createOwner } = require('./owner');
 const { createOwnerApi } = require('./ownerapi'); // Best Deal On Bot extension: per-business read API // owner briefing module: inert unless tenant.owner_briefing.enabled
 const { ADMIN_PATH: BDO_VOICE_ADMIN_PATH, createBdoVoiceAdmin, createProviderKeyCheck } = require('./bdo-voice-admin');
 const { createOps: createBdoOps, P: BDO_OPS_PREFIX } = require('./bdo-ops-read');
+const { createBdoParity, PREFIX: BDO_PARITY_PREFIX } = require('./bdo-admin-parity');
 const { mountBdoSiteMail, PREFIX: BDO_SITEMAIL_PREFIX } = require('./bdo-sitemail-host');
 const { createManagedVoice } = require('./bdo-managed-voice');
 const { APPROVAL_PATH: BDO_VOICE_TEST_APPROVAL_PATH, createBdoOwnerTestRoute } = require('./bdo-owner-test-route');
@@ -619,7 +620,8 @@ function createApp(d) {
     sendEmail: (m) => d.emailFor(null).send(m),
     fetchImpl: d.mailFetch || (d.mode !== 'live' && mailEnv.MAIL_MOCK === '1' ? require('./mail/mock').mockFetch() : globalThis.fetch),
   });
-  const bdoOps = createBdoOps(d);
+  const bdoOps = createBdoOps({...d, owner});
+  const bdoParity = createBdoParity(d);
   const privateSiteMail = mountBdoSiteMail(d, log);
   const handler = async (req, res) => {
     const u = new URL(req.url, 'http://x');
@@ -628,6 +630,7 @@ function createApp(d) {
         if (privateSiteMail) return await privateSiteMail.route(req, res, u);
         return json(res, 404, { error:'not_found' });
       }
+      if (u.pathname.startsWith(BDO_PARITY_PREFIX)) return await bdoParity.route(req,res,u);
       if (u.pathname.startsWith(BDO_OPS_PREFIX)) return await bdoOps.route(req, res, u);
       if (u.pathname === BDO_VOICE_TEST_APPROVAL_PATH) {
         return bdoPilot?.ownerTest ? await bdoPilot.ownerTest.route(req,res) : json(res,404,{error:'not_found'});

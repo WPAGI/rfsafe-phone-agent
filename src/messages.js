@@ -51,12 +51,12 @@ class SentMessages {
       subject: null, text: null, html: null, links: r.links || [], provider_id: r.provider_id || null, status: r.kind === 'sent' ? 'sent' : 'failed', error: r.reason || null, caller_fp: r.caller_fp || null, legacy: true,
     }));
   }
-  list(channel) {
-    let all = this.read().filter((r) => r.channel === channel);
+  list(channel, { tenant } = {}) {
+    let all = this.read().filter((r) => r && r.channel === channel && (!tenant || r.tenant === tenant));
     if (channel === 'email') {
       const have = new Set(all.map((r) => r.provider_id).filter(Boolean));
       const first = all.length ? all.reduce((m, r) => (r.at < m ? r.at : m), all[0].at) : null;
-      all = all.concat(this.legacyEmails().filter((r) => !(r.provider_id && have.has(r.provider_id)) && (!first || r.at < first)));
+      all = all.concat(this.legacyEmails().filter((r) => (!tenant || r.tenant === tenant) && !(r.provider_id && have.has(r.provider_id)) && (!first || r.at < first)));
     }
     return all.reverse().sort((a, b) => String(b.at).localeCompare(String(a.at)));
   }

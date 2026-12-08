@@ -87,7 +87,7 @@ function csvCell(v) { let s = v == null ? '' : String(v); if (/^[=+\-@\t\r]/.tes
 const toCsv = (cols, rows) => [cols.join(','), ...rows.map((r) => cols.map((c) => csvCell(r[c])).join(','))].join('\r\n') + '\r\n';
 
 // Newsletter: one list per person (email and/or caller-ID phone), with separate email and text consent + proof.
-function newsletterRows(file, { all = false } = {}) {
+function newsletterRows(file, { all = false, tenant } = {}) {
   let lines = []; try { lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean); } catch { return []; }
   const rows = []; const byEmail = new Map(); const byPhone = new Map();
   const blank = (tenant) => ({ name: '', email: '', phone: '', tenant, confirmed_at: '', source: 'phone', consent_method: '', confirm_ip: '', user_agent: '', unsubscribed_at: '', email_optin: '', sms_optin: '', sms_requested_at: '', sms_call: '', sms_consent_wording: '', sms_confirmed_at: '', sms_confirm_reply: '', sms_stopped_at: '' });
@@ -106,6 +106,7 @@ function newsletterRows(file, { all = false } = {}) {
   };
   for (const l of lines) {
     let e; try { e = JSON.parse(l); } catch { continue; }
+    if (!e || (tenant && e.tenant !== tenant)) continue;
     if (e.kind === 'confirmed') { const r = get(e.tenant, e.email); Object.assign(r, { name: e.name || r.name, confirmed_at: e.at, source: e.source || 'phone', consent_method: 'phone verbal yes + email double opt-in click', confirm_ip: e.ip || '', user_agent: e.ua || '', unsubscribed_at: '', email_optin: 'subscribed' }); }
     else if (e.kind === 'unsubscribed') { const r = byEmail.get(e.tenant + '|' + String(e.email || '').trim().toLowerCase()); if (r) { r.unsubscribed_at = e.at; r.email_optin = 'unsubscribed'; } }
     else if (e.kind === 'profile') { const r = get(e.tenant, e.email, e.phone); if (e.name != null) r.name = e.name; }

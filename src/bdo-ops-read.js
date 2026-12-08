@@ -1,18 +1,20 @@
 'use strict';
 const crypto = require('node:crypto');
+const legacy = require('./bdo-legacy-ops');
 const { readJsonl } = require('./owner/summary');
 const { ReceivedMail, addrDomain } = require('./mail/client');
 const DOMAIN = 'bestdealon.app';
 const P = '/internal/bdo-ops/v1/';
-function createOps({ env = {}, tenants, callRecords, sentMessages, kbGapFile,
-  listMail, mailFetch, clock = Date.now } = {}) {
+function createOps(deps = {}) {
+  const { env = {}, tenants, callRecords, sentMessages, kbGapFile,
+  listMail, mailFetch, clock = Date.now } = deps;
   const secret = env.BDO_OPS_READ_KEY || '';
   const enabled = env.BDO_OPS_READ_ENABLED === '1' && /^[a-zA-Z0-9_-]{43,128}$/.test(secret);
   const mail = new ReceivedMail({ key: env.RESEND_MAIL_READ_KEY, allowed: DOMAIN, maxPages: 2, maxThreads: 10, fetchImpl: mailFetch });
   const queryMail = listMail || (() => mail.list());
   const hash = v => crypto.createHash('sha256').update(v).digest();
   const digest = hash('Bearer ' + secret);
-  const allowed = new Set(['calls', 'texts', 'sent-email', 'incoming-mail', 'missed']);
+  const allowed = new Set(['calls', 'texts', 'sent-email', 'incoming-mail', 'missed', ...legacy.VIEWS]);
   const clip = (v, n = 180) => typeof v === 'string' ? v.slice(0, n) : '';
   const contact = v => clip(v, 160).replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]').replace(/\+?\d[\d .()-]{7,}\d/g, '[number]');
   let count = 0, limitFrom = -Infinity, inbox = null, inboxAt = -Infinity, pending = null;
@@ -34,6 +36,7 @@ function createOps({ env = {}, tenants, callRecords, sentMessages, kbGapFile,
     const order = (rows, at) => rows.slice().sort((a,b) => String(at(b)).localeCompare(String(at(a)))).slice(0,50);
     try {
       let rows;
+      if (legacy.VIEWS.has(kind)) rows = legacy.project(kind, deps, t, n);
       if (kind === 'calls') rows = order((callRecords.read()).filter(mine),r=>r.at).map(r=>({at:clip(r.at,40), direction:clip(r.direction||'inbound',32), seconds:Number.isFinite(r.seconds)?r.seconds:null}));
       if (kind === 'texts' || kind === 'sent-email') rows = order((sentMessages.list(kind==='texts'?'sms':'email')).filter(mine),r=>r.at).map(r=>({at:clip(r.at,40), status:clip(r.status||'recorded',32), subject:contact(r.subject)}));
       if (kind === 'missed' && !kbGapFile) throw Error('source_unavailable');

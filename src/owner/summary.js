@@ -52,10 +52,10 @@ function unanswered({ gaps, calls, msgs, outbox, tz, limit = 25 }) {
 const NUMWORD = ['one', 'two', 'three', 'four', 'five'];
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
-function collect({ tenant, files, now, tz }) {
+function collect({ tenant, files, now, tz, strictTenant = false }) {
   const day = localParts(now, tz).date;
-  const sameDay = (r) => r && r.at && localParts(new Date(r.at), tz).date === day;
-  const mine = (r) => !r.tenant || r.tenant === tenant.id;
+  const sameDay = (r) => r && r.at && (!strictTenant || Number.isFinite(Date.parse(r.at))) && localParts(new Date(r.at), tz).date === day;
+  const mine = (r) => strictTenant ? r?.tenant === tenant.id : !!r && (!r.tenant || r.tenant === tenant.id);
   const calls = readJsonl(files.callRecords).filter((r) => mine(r) && sameDay(r) && r.direction !== 'outbound_owner');
   const msgs = readJsonl(files.sentMessages).filter((r) => mine(r) && sameDay(r));
   const outbox = readJsonl(files.outbox).filter((r) => r.tenant === tenant.id && sameDay(r));
@@ -64,8 +64,9 @@ function collect({ tenant, files, now, tz }) {
   const texts = msgs.filter((r) => r.channel === 'sms'); const emails = msgs.filter((r) => r.channel === 'email');
   const inboundTexts = texts.filter((r) => r.inbound != null);
   const topicCount = new Map();
-  for (const c of calls) for (const q of [...(c.kb_queries || []), ...(c.emails || []).map((e) => e.topic).filter(Boolean)]) { const k = String(q).toLowerCase().slice(0, 60); topicCount.set(k, (topicCount.get(k) || 0) + 1); }
-  for (const g of gaps) { const k = String(g.question || '').toLowerCase().slice(0, 60); if (k) topicCount.set(k, (topicCount.get(k) || 0) + 1); }
+  const topic = q => strictTenant ? scrub(q, 60).toLowerCase() : String(q || '').toLowerCase().slice(0, 60);
+  for (const c of calls) for (const q of [...(c.kb_queries || []), ...(c.emails || []).map((e) => e.topic).filter(Boolean)]) { const k = topic(q); topicCount.set(k, (topicCount.get(k) || 0) + 1); }
+  for (const g of gaps) { const k = topic(g.question); if (k) topicCount.set(k, (topicCount.get(k) || 0) + 1); }
   const topics = [...topicCount.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k]) => k);
   const orderLookups = calls.filter((c) => (c.tools || []).includes('order_status')).length + events.filter((e) => e.kind === 'order_lookup').length;
   const messages = outbox.filter((o) => o.kind === 'message'); const voicemails = outbox.filter((o) => o.kind === 'voicemail');
