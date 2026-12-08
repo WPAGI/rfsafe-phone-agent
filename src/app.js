@@ -345,6 +345,19 @@ function createApp(d) {
     const sess = auth.session(cookies.pa_admin);
     const p = u.pathname;
     const form = async () => (req.method === 'POST' ? Object.fromEntries(new URLSearchParams(await readBody(req, 8192))) : {});
+    if (p === '/admin/voice-agents') {
+      if (!sess) return req.method === 'GET' ? adminUiSend(res, 303, '', { location: '/admin/login' }) : json(res, 401, { error: 'unauthorized' });
+      const probe = require('./voice-agents-probe');
+      const csrf = auth.csrfFor(sess.sid);
+      if (req.method === 'GET') return adminUiSend(res, 200, adm.shell('Voice Agents', probe.page(csrf)));
+      if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' });
+      if (!sameOrigin(req) || !String(req.headers['content-type'] || '').startsWith('application/x-www-form-urlencoded')) return json(res, 403, { error: 'forbidden' });
+      let f; try { f = await form(); } catch { return json(res, 400, { error: 'invalid_request' }); }
+      if (!f.csrf || !safeEq(f.csrf, csrf)) return json(res, 403, { error: 'forbidden' });
+      if (!voiceProbeLimiter.allow(sess.sid)) return json(res, 429, { error: 'rate_limited' });
+      const result = await probe.check(f.key);
+      return adminUiSend(res, 200, adm.shell('Voice Agents', probe.page(csrf, result)));
+    }
     if (p === '/admin/mail') {
       if (!sess) return adminUiSend(res, 303, '', { location: '/admin/login' });
       return adminUiSend(res, 303, '', { location: '/mail' }, [`mail_session=${cookies.pa_admin}; HttpOnly; Secure; SameSite=Strict; Path=/mail; Max-Age=${adm.SESSION_MS / 1000}`]);
@@ -495,7 +508,7 @@ function createApp(d) {
     const nowMs = now().getTime ? now().getTime() : Date.now();
     return adminUiSend(res, 200, adm.dashboard({ csrf: sess ? auth.csrfFor(sess.sid) : '', nl: nlRows, calls, q, now: nowMs, tenants: d.tenants.list(), channelLog: readChannelLog(), err: (u.searchParams.get('err') || '').slice(0, 300) }));
   }
-  const ADMIN_UI = new Set(['/admin/mail', '/admin/login', '/admin/auth', '/admin/logout', '/admin/newsletter.csv', '/admin/calls.csv', '/admin/kb-gaps.csv', '/admin/channels', '/admin/messages', '/admin/messages.csv', '/admin/usage', '/admin/usage.json']);
+  const ADMIN_UI = new Set(['/admin/voice-agents', '/admin/mail', '/admin/login', '/admin/auth', '/admin/logout', '/admin/newsletter.csv', '/admin/calls.csv', '/admin/kb-gaps.csv', '/admin/channels', '/admin/messages', '/admin/messages.csv', '/admin/usage', '/admin/usage.json']);
   // Daily usage snapshot push: POST only, Bearer USAGE_SNAPSHOT_SECRET (no session/CSRF), rate-limited per IP.
   // Never logs the body or the secret: status and byte count only.
   const snapLimiter = new (require('./usage').SimpleLimiter)({ max: d.usageSnapshotRateMax || 10, windowMs: 60000 });
@@ -516,6 +529,7 @@ function createApp(d) {
     let stored_at; try { stored_at = US.store(d.usageSnapshotFile, v.value, now().getTime ? now().getTime() : Date.now()); } catch { return done(500, { error: 'store_failed' }); }
     return done(200, { ok: true, stored_at });
   }
+  const voiceProbeLimiter = new (require('./usage').SimpleLimiter)({ max: 4, windowMs: 60000 });
   const usageLimiter = new (require('./usage').SimpleLimiter)({ max: d.usageRateMax || 30, windowMs: 60000 });
 
   // Private read-only mail viewer at /mail (src/mail). Owner sign-in is the existing admin magic link (AdminAuth),
