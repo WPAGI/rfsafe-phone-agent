@@ -9,8 +9,8 @@ const DEFAULT_SETTINGS = { auto_send: false, kill_switch: false, daily_cap: 10, 
 const MAX_LOG = 5000;
 const rid = (p) => p + crypto.randomBytes(9).toString('base64url');
 class MailboxStore {
-  constructor({ file, sealer, now = () => Date.now() }) {
-    this.file = file; this.sealer = sealer; this.now = now;
+  constructor({ file, sealer, now = () => Date.now(), trackContentRevision = false }) {
+    this.file = file; this.sealer = sealer; this.now = now; this.trackContentRevision = trackContentRevision;
     this.db = { v: 1, meta: {}, copies: {}, moves: [], drafts: {}, sent: {}, keys: {}, calls: [], settings: { ...DEFAULT_SETTINGS }, autosent: [], settings_log: [] };
     if (file && fs.existsSync(file)) { const d = JSON.parse(fs.readFileSync(file, 'utf8')); this.db = { ...this.db, ...d, settings: { ...DEFAULT_SETTINGS, ...(d.settings || {}) } }; }
   }
@@ -55,12 +55,19 @@ class MailboxStore {
     const cur = this.draft(id); if (!cur) return null;
     const { id: _i, status: st, created, updated, author, reply_to_id, ...content } = cur;
     const next = { ...content, ...patch };
-    if (patch && patch.body && cur.body && patch.body !== cur.body) {
+    const changed = this.trackContentRevision && ['subject','body','to'].some(k => patch && Object.hasOwn(patch,k) && patch[k] !== cur[k]);
+    if (changed) {
+      next.content_generation = crypto.randomBytes(16).toString('hex');
+      // Any saved content change invalidates both reviewer decisions and owner approval. Keep the encrypted history.
+      if (next.bdo_review) next.bdo_review = { ...next.bdo_review, state:'pending_review' };
+      next.versions = [...(cur.versions || []), { at:this.iso(), subject:cur.subject, body:cur.body,
+        reason:cur.reason || null, status:cur.status }].slice(-20);
+    } else if (!this.trackContentRevision && patch && patch.body && cur.body && patch.body !== cur.body) {
       next.versions = [...(cur.versions || []), { at: this.iso(), body: cur.body, reason: cur.reason || null, status: cur.status }].slice(-20);
     }
     // A draft the owner discarded stays discarded: a bot step (held, sent) never brings it back.
     const keep = st === 'discarded' && status !== 'discarded';
-    this.db.drafts[id] = { id, status: keep ? st : (status || st), created, updated: this.iso(), author, reply_to_id, box: this.sealer.seal(next) }; this.save(); return this.draft(id);
+    this.db.drafts[id] = { id, status: keep ? st : (status || (changed && st === 'held' ? 'draft' : st)), created, updated: this.iso(), author, reply_to_id, box: this.sealer.seal(next) }; this.save(); return this.draft(id);
   }
   // ---- sent copies ----
   addSent(s) { const id = rid('s_'); this.db.sent[id] = { id, at: this.iso(), via: s.via, box: this.sealer.seal({ to: s.to, from: s.from, subject: s.subject, body: s.body, approved_by: s.approved_by, grade: s.grade || null, resend_id: s.resend_id || null, reply_to_id: s.reply_to_id || null }) }; this.save(); return this.sentCopy(id); }

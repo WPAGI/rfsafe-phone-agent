@@ -41,7 +41,7 @@ function createMailbox(o = {}) {
   if (!reason && !primary) reason = 'MAIL_DOMAINS is empty';
   if (!reason && !o.file) reason = 'no data directory';
   if (reason) return { enabled: false, reason, ownerRoute: null, botRoute: null };
-  const store = new MailboxStore({ file: o.file, sealer, now });
+  const store = new MailboxStore({ file: o.file, sealer, now, trackContentRevision:o.trackContentRevision === true });
   const keys = new BotKeys({ store, site: primary, now, perMinute: o.perMinute || 30, perDay: o.perDay || 2000 });
   const sentMail = new SentMail({ key: env.RESEND_MAIL_READ_KEY, allowed, fetchImpl, now });
   const checker = o.checker || new P.XaiChecker({ apiKey: env.XAI_API_KEY, model: env.XAI_TEXT_MODEL || 'grok-4.7', fetchImpl });

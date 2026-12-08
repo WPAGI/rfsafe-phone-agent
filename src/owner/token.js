@@ -27,7 +27,7 @@ class OwnerTokens {
     if (!p || typeof p.exp !== 'number' || p.exp < t) return { ok: false, reason: 'expired' };
     if (this.used.has(p.n)) return { ok: false, reason: 'replayed' };
     this.used.set(p.n, p.exp);
-    return { ok: true, tenant: p.t, to: p.to, kind: p.k === 'alert' ? 'alert' : 'daily', alert: p.a || null };
+    return { ok: true, tenant: p.t, to: p.to, kind: ['alert','daily','test'].includes(p.k) ? p.k : 'daily', alert: p.a || null };
   }
 }
 // The token can arrive as a custom SIP header or as a URI parameter on the Request-URI/To header.

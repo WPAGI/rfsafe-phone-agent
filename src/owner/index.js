@@ -6,6 +6,7 @@ const {randomBytes} = require('node:crypto');
 const {FeedbackStore, redactFeedback, FEEDBACK_QUESTION} = require('./bdo-feedback');
 const C = require('./config'); const { PinStore } = require('./pin'); const S = require('./summary'); const A = require('./alerts');
 const { TwilioVoiceRest, MockVoice } = require('./voice');
+const { planDispatch, callbackKind } = require('./dispatch');
 const { OwnerTokens, tokenFromSip, HEADER: TOKEN_HEADER } = require('./token');
 const { fp, appendJsonl, readBody } = require('../util');
 const { buildEmail, cleanSummary, validEmail } = require('../email');
@@ -24,7 +25,13 @@ function createOwner(d, { log: rawLog = () => {}, tokenSecretFor = d.ownerTokenS
   const mockVoice = new MockVoice();
   const tokens = d.ownerTokens || new OwnerTokens({ now: () => +now() });
   const tokenSecret = (t) => { try { return tokenSecretFor ? tokenSecretFor(t) : null; } catch { return null; } };
-  const voiceFor = (t) => { if (d.ownerVoiceFor) return d.ownerVoiceFor(t); const tr = d.smsFor && d.smsFor(t); return tr && tr.sid && tr.tok && tr.fetch ? new TwilioVoiceRest({ accountSid: tr.sid, authToken: tr.tok, user: tr.user, fetchImpl: tr.fetch }) : mockVoice; };
+  const voiceFor = (t) => {
+    if (d.ownerVoiceFor) return d.ownerVoiceFor(t);
+    const tr = d.smsFor && d.smsFor(t);
+    if (tr?.sid && tr?.tok && tr?.fetch) return new TwilioVoiceRest({accountSid:tr.sid,authToken:tr.tok,user:tr.user,fetchImpl:tr.fetch});
+    // An unconfigured live BDO line cannot report a mock CallSid as a placed call.
+    return d.mode==='live' && t.id==='bestdealon' ? null : mockVoice;
+  };
   const enabledTenants = () => (d.tenants ? d.tenants.list().filter(C.enabled) : []);
   const dayOf = (t) => C.localParts(now(), C.settings(t).timezone).date;
   const safe = (f) => { try { return f(); } catch (e) { rawLog('owner.error', { err: e.message }); return null; } };
@@ -35,7 +42,8 @@ function createOwner(d, { log: rawLog = () => {}, tokenSecretFor = d.ownerTokenS
   const files = () => ({ callRecords: d.callRecords && d.callRecords.file, sentMessages: d.sentMessages && d.sentMessages.file, outbox: dir && path.join(dir, 'owner-outbox.jsonl'), kbGaps: d.kbGapFile, events: F.events });
   const base = () => String(d.publicBaseUrl || '').replace(/\/$/, '');
 
-  const collectToday = (t) => S.collect({ tenant: t, files: files(), now: now(), tz: C.settings(t).timezone });
+  const strictBdo = t => t.id==='bestdealon' && t.brand?.site==='bestdealon.app';
+  const collectToday = (t) => S.collect({tenant:t,files:files(),now:now(),tz:C.settings(t).timezone,strictTenant:strictBdo(t)});
   function briefingText(t, name) { return S.render(collectToday(t), { name }); }
   // Written copy (text/email): the spoken briefing plus the numbered list of unanswered questions.
   function briefingCopy(t) { const st = collectToday(t); const list = S.renderUnansweredList(st.unanswered || []); return S.render(st) + (list ? '\n\n' + list : ''); }
@@ -55,10 +63,16 @@ function createOwner(d, { log: rawLog = () => {}, tokenSecretFor = d.ownerTokenS
 
   // ---- outbound owner call ----
   async function placeCall(t, to, kind, detail = {}) {
-    if (!C.isOwner(t, to)) { audit(t, 'call_refused', { to: fp(to), reason: 'not_owner_number' }); return { ok: false, error: 'not_owner_number' }; }
-    const q = `t=${encodeURIComponent(t.id)}&k=${encodeURIComponent(kind)}${detail.alert ? '&a=' + encodeURIComponent(detail.alert) : ''}`;
-    let r; try { r = await voiceFor(t).createCall({ from: t.numbers[0], to, url: `${base()}/twilio/owner/answer?${q}`, statusCallback: `${base()}/twilio/owner/status?${q}` }); }
-    catch (e) { audit(t, 'call_failed', { kind, to: fp(to), err: String(e.message).slice(0, 80) }); event(t, { kind: 'error', source: 'owner_call' }); return { ok: false, error: 'call_failed' }; }
+    const plan=planDispatch({tenant:t,to,kind,alert:detail.alert,publicBaseUrl:base(),mode:d.mode});
+    if (!plan.ok) { audit(t,'call_refused',{kind,to:fp(to),reason:plan.error}); return plan; }
+    let r;
+    try {
+      const transport=voiceFor(t);
+      if (!transport) { audit(t,'call_refused',{kind,to:fp(to),reason:'voice_transport_unavailable'}); return {ok:false,error:'voice_transport_unavailable'}; }
+      r=await transport.createCall(plan.request);
+    }
+    catch { audit(t,'call_failed',{kind,to:fp(to)}); event(t,{kind:'error',source:'owner_call'}); return {ok:false,error:'call_failed'}; }
+    if (!r?.sid) { audit(t,'call_failed',{kind,to:fp(to)}); return {ok:false,error:'call_failed'}; }
     const rec = { at: now().toISOString(), tenant: t.id, call: r.sid, direction: 'outbound_owner', kind, to: fp(to), to_last4: last4(to), alert: detail.alert || null, status: 'queued' };
     safe(() => F.calls && appendJsonl(F.calls, rec));
     safe(() => d.callRecords && d.callRecords.add({ at: rec.at, ended_at: null, call: r.sid, tenant: t.id, caller: to, direction: 'outbound_owner', seconds: null, tools: [], kb_queries: [], emails: [], texts: null, newsletter_optin: false, summary: kind === 'daily' ? 'Outbound owner daily briefing call' : `Outbound owner alert call (${detail.alert || kind})` }));
@@ -291,9 +305,9 @@ function createOwner(d, { log: rawLog = () => {}, tokenSecretFor = d.ownerTokenS
     const t = d.tenants.get(String(u.searchParams.get('t') || ''));
     if (!t || !verify(t, params)) { rawLog('twilio.webhook_rejected', { route: u.pathname }); res.writeHead(403); return res.end(); }
     if (!C.enabled(t)) { res.writeHead(404); return res.end(); }
-    const s = C.settings(t); const kind = u.searchParams.get('k') === 'alert' ? 'alert' : 'daily'; const alertKind = u.searchParams.get('a') || '';
+    const s = C.settings(t); const kind = callbackKind(u.searchParams.get('k')); const alertKind = u.searchParams.get('a') || '';
     const V = `voice="${xml(C.twilioVoice(t))}"`; const q = `t=${encodeURIComponent(t.id)}&k=${kind}${alertKind ? '&a=' + encodeURIComponent(alertKind) : ''}`;
-    const to = params.To; const what = kind === 'alert' ? 'an urgent update' : 'your daily update';
+    const to = params.To; const what = kind === 'alert' ? 'an urgent update' : kind === 'test' ? 'a test of your owner briefing' : 'your daily update';
     const p = u.pathname;
     if (p === '/twilio/owner/answer') {
       if (!C.isOwner(t, to)) { audit(t, 'answer_refused', { to: fp(to) }); return send(200, '<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>'); }
@@ -372,7 +386,7 @@ function createOwner(d, { log: rawLog = () => {}, tokenSecretFor = d.ownerTokenS
   const UNANSWERED_GUIDE = '"unanswered" lists every question today the knowledge base could not answer (oldest first; question, channel, time, outcome). Use it for "what were they?" or "tell me more about the second one". Numbers in it match the order read in the briefing.';
   const BRIEF_DEF = { type: 'function', name: 'owner_briefing', description: 'Owner briefing data. First call it with the PIN exactly as the owner said it (never repeat the PIN aloud). After it returns ok once, call it again without a PIN whenever the owner asks a follow-up question about today; answer only from what it returns.', parameters: { type: 'object', properties: { pin: { type: 'string', description: 'the PIN digits as spoken (first call only)' } } } };
   function grokSession(t, claim, baseTools) {
-    const name = C.ownerName(t, claim.to); const what = claim.kind === 'alert' ? 'an urgent update' : 'your daily update';
+    const name = C.ownerName(t, claim.to); const what = claim.kind === 'alert' ? 'an urgent update' : claim.kind === 'test' ? 'a test of your owner briefing' : 'your daily update';
     let verified = false; let fails = 0; let justVerified = false;
     const endDef = baseTools.definitions().filter((x) => x.name === 'end_call');
     const sender = ownerSender(t, claim.to, 'outbound_grok');
@@ -433,7 +447,7 @@ function createOwner(d, { log: rawLog = () => {}, tokenSecretFor = d.ownerTokenS
   }
 
   // ---- data for the admin Outbound page (src/owner/outbound.js) ----
-  function unansweredFor(t, date) { const tz = C.settings(t).timezone; const at = date ? new Date(date + 'T16:00:00Z') : now(); return S.collect({ tenant: t, files: files(), now: at, tz }).unanswered || []; }
+  function unansweredFor(t, date) { const tz = C.settings(t).timezone; const at = date ? new Date(date + 'T16:00:00Z') : now(); return S.collect({ tenant: t, files: files(), now: at, tz, strictTenant:strictBdo(t) }).unanswered || []; }
   function recentCalls(t, n = 30) {
     const rows = S.readJsonl(F.calls).filter((r) => r.tenant === t.id); const by = new Map();
     for (const r of rows) { const k = r.call || r.at; by.set(k, { ...(by.get(k) || {}), ...Object.fromEntries(Object.entries(r).filter(([, v]) => v != null)) }); }
@@ -442,7 +456,12 @@ function createOwner(d, { log: rawLog = () => {}, tokenSecretFor = d.ownerTokenS
   function auditLog(t, n = 20) { return S.readJsonl(F.audit).filter((a) => a.tenant === t.id && /^(pin_set|pin_changed|pin_cleared|settings_saved|test_call)/.test(a.action)).reverse().slice(0, n); }
   function setPin(t, pin, by) { const had = pins.has(t.id); pins.set(t.id, String(pin)); audit(t, had ? 'pin_changed' : 'pin_set', { by }); }
   function auditAdmin(t, action, fields) { audit(t, action, fields); }
-  async function testCall(t, to, by) { audit(t, 'test_call', { to: fp(to), by }); return placeCall(t, to, 'test'); }
+  async function testCall(t, to, by) {
+    if (!C.enabled(t)) return {ok:false,error:'owner_briefing_disabled'};
+    if (!pins.has(t.id)) return {ok:false,error:'pin_not_set'};
+    audit(t,'test_call',{to:fp(to),by});
+    return placeCall(t,to,'test');
+  }
 
   return { unansweredFor, recentCalls, auditLog, setPin, auditAdmin, testCall, briefingPreview: (t) => briefingText(t), claimGrokCall, grokSession, tokens, start, stop, tick, runDaily, alert, wrapLog, wrapNotify, wrapTools, onCallEnd, route, admin, validate: C.validate, pins, mockVoice, files: F, redactPins };
 }

@@ -9,6 +9,7 @@ const { newKey, Sealer } = require('../vendor/sitemail/src/mailbox/crypto');
 const { MailboxStore } = require('../vendor/sitemail/src/mailbox/store');
 const { mountBestDealOnPrivate } = require('../vendor/sitemail/bestdealon-private');
 const token = 'abcd'.repeat(16);
+const reviewToken='dcba'.repeat(16);
 const inbox = 'bestdealon-test-id';
 const thread = 'thread-test-id';
 const email = 'email-test-id';
@@ -16,7 +17,7 @@ const id = `i.${inbox}.${thread}.${email}`;
 const address = 'fixture@bestdealon.app';
 const incoming = { id: email, direction:'inbound', from: 'person@example.test', to:[address], subject:'Visible test', text:'Private message', created_at:'2026-12-08T01:00:00Z' };
 
-async function setup(t, { writes = true, providerAddress = address, catalogTenant = 'bestdealon', seed } = {}) {
+async function setup(t, { writes = true, providerAddress = address, catalogTenant = 'bestdealon', seed, review = false } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdo-private-review-'));
   const calls = [];
   const source = { tenant:catalogTenant, entries:[{slug:'existing',title:'Existing Best Deal On article',text:'Visible in current Best Deal On catalog.',topic:'General'}] };
@@ -28,6 +29,7 @@ async function setup(t, { writes = true, providerAddress = address, catalogTenan
     dataDir, tenant: { id: 'bestdealon' },
     env: {
       BDO_SITEMAIL_PRIVATE_ENABLED:'1', BDO_SITEMAIL_PRIVATE_WRITES_ENABLED:writes?'1':'0',
+      ...(review?{BDO_SITEMAIL_AGENT_REVIEW_WRITES_ENABLED:'1',BDO_SITEMAIL_REVIEW_WRITE_TOKEN:reviewToken}:{}),
       BDO_SITEMAIL_OWNER_TOKEN:token, BDO_SITEMAIL_MAILBOX_ENC_KEY:enc,
       BDO_SITEMAIL_RESEND_READ_KEY:'fixture-read-only', BDO_SITEMAIL_INBOX_ID:inbox, BDO_SITEMAIL_INBOX_ADDRESS:address,
     },
@@ -138,7 +140,7 @@ test('agent Inbox reports true empty with no provider, access denied without own
   assert.equal((await route('/agent-inbox/queue',{headers:{origin:'https://bestdealon.app'}})).status,403);
   const result=await route('/agent-inbox/queue');
   assert.equal(result.status,200);
-  assert.deepEqual(result.payload,{items:[],total:0,capabilities:{automatic_review:false,send:false}});
+  assert.deepEqual(result.payload,{items:[],total:0,capabilities:{automatic_review:false,send:false,local_review:false}});
   assert.match(result.cache,/no-store/);
   assert.equal((await route('/agent-inbox/queue',{body:{run:true}})).status,404);
   assert.equal(calls.length,0);
@@ -188,4 +190,67 @@ test('a real owner-created draft appears in both workspaces until discarded, wit
   assert.deepEqual((await route('/agent-inbox/draft/'+d)).payload.reviews,[]);
   await route('/mailbox/drafts/'+d+'/discard',{body:{}});
   assert.equal((await route('/agent-inbox/queue')).payload.total,0);
+});
+
+test('agent review write token, explicit state transitions and owner approval never trigger a provider', async t=>{
+  const {route,calls,seeded}=await setup(t,{writes:false,review:true,seed(store){
+    const d=store.createDraft({author:'owner',reply_to_id:id,to:'review-only@example.test',subject:'Review this',body:'Content to review'});
+    const bad=store.createDraft({author:'owner',reply_to_id:'i.other-inbox-id.thread-test-id.email-test-id',to:'outside@example.test',subject:'Do not expose',body:'Other inbox'});
+    return {d,bad};
+  }});
+  const p='/agent-inbox/draft/'+seeded.d.id;
+  const act=(action,revision,extra={},auth=reviewToken)=>route(p+'/'+action,{auth,body:{revision,confirm:action.toUpperCase(),...extra}});
+  let data=(await route(p)).payload;
+  assert.equal(data.capabilities.local_review,true);
+  assert.equal((await route(p,{auth:reviewToken})).status,401);
+  assert.equal((await act('hold',data.draft.revision,{},token)).status,401);
+  assert.equal((await act('approve',data.draft.revision)).status,409);
+  assert.equal((await act('review',data.draft.revision,{decision:'pass',confirm:'WRONG'})).status,400);
+  assert.equal((await route('/agent-inbox/draft/'+seeded.bad.id+'/review',{auth:reviewToken,body:{revision:data.draft.revision,confirm:'REVIEW',decision:'pass'}})).status,404);
+  const original=data.draft.revision;
+  data=(await act('review',original,{decision:'fail',note:'Internal reason only'})).payload;
+  assert.equal(data.draft.status,'held');
+  assert.equal(data.draft.review_state,'held');
+  assert.equal((await act('requeue',original)).status,409);
+  data=(await act('requeue',data.draft.revision)).payload;
+  assert.equal(data.draft.review_state,'pending_review');
+  data=(await act('review',data.draft.revision,{decision:'pass'})).payload;
+  assert.equal(data.draft.review_state,'awaiting_owner');
+  data=(await act('approve',data.draft.revision)).payload;
+  assert.equal(data.draft.review_state,'approved');
+  assert.equal(data.draft.status,'draft');
+  assert.equal(data.delivery,'none');
+  assert.deepEqual(data.decisions.map(x=>x.action),['review','requeue','review','approve']);
+  assert.equal(data.decisions[0].source,'owner-recorded');
+  assert.equal((await act('approve',data.draft.revision)).status,409);
+  assert.equal((await route('/mailbox/drafts/'+seeded.d.id+'/send',{body:{confirm:'SEND'}})).status,404);
+  assert.equal((await route('/agent-inbox/queue')).payload.items[0].review_state,'approved');
+  assert.equal(calls.length,0);
+});
+
+test('review actions default off, and  A to B to A edits invalidate pass and approval', async t=>{
+  const {route,calls,seeded,dataDir}=await setup(t,{review:true,seed(store){
+    return store.createDraft({author:'owner',reply_to_id:id,to:'owner-review@example.test',subject:'Test subject',body:'Original'});
+  }});
+  const p='/agent-inbox/draft/'+seeded.id;
+  const action=(action,revision,extra)=>route(p+'/'+action,{auth:reviewToken,body:{revision,confirm:action.toUpperCase(),...extra}});
+  let d=(await route(p)).payload.draft;
+  d=(await action('review',d.revision,{decision:'pass',note:'Encrypted owner note'})).payload.draft;
+  const stale=d.revision;
+  d=(await action('approve',d.revision)).payload.draft;
+  assert.equal(d.review_state,'approved');
+  const mp='/mailbox/drafts/'+seeded.id+'/save';
+  assert.equal((await route(mp,{body:{body:'Changed'}})).status,200);
+  assert.equal((await route(mp,{body:{body:'Original'}})).status,200);
+  const x=(await route(p)).payload;
+  assert.equal(x.draft.review_state,'pending_review');
+  assert.deepEqual(x.versions.map(v=>v.body),['Changed','Original']);
+  assert.equal(x.decisions.length,2);
+  assert.notEqual(x.draft.revision,stale);
+  assert.equal((await action('approve',stale)).status,409);
+  assert.equal((await action('approve',x.draft.revision)).status,409);
+  assert.equal(calls.length,0);
+  assert.doesNotMatch(fs.readFileSync(path.join(dataDir,'bdo-sitemail-private-v1','mailbox.json'),'utf8'),/Encrypted owner note|Original|owner-review@example/);
+  const off = await setup(t);
+  assert.equal((await off.route(p+'/approve',{auth:reviewToken,body:{revision:stale,confirm:'APPROVE'}})).status,404);
 });

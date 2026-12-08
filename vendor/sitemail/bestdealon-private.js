@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { timingSafeEqual } = require('node:crypto');
+const { createHash, timingSafeEqual } = require('node:crypto');
 const { Readable } = require('node:stream');
 const { createMailbox } = require('./src/mailbox');
 const { createKbAdmin } = require('./src/kbadmin');
@@ -77,6 +77,9 @@ function mountBestDealOnPrivate({ env = process.env, dataDir, tenant, bestDealOn
   const enc = env.BDO_SITEMAIL_MAILBOX_ENC_KEY;
   const inboxId = String(env.BDO_SITEMAIL_INBOX_ID || '');
   const address = String(env.BDO_SITEMAIL_INBOX_ADDRESS || '').trim().toLowerCase();
+  const reviewToken = env.BDO_SITEMAIL_REVIEW_WRITE_TOKEN;
+  const reviewEnabled = env.BDO_SITEMAIL_AGENT_REVIEW_WRITES_ENABLED === '1' && TOKEN.test(reviewToken || '') &&
+    reviewToken !== token && reviewToken !== enc;
   const key = env.BDO_SITEMAIL_RESEND_READ_KEY ||
     (env.BDO_SITEMAIL_ALLOW_LEGACY_READ_KEY === '1' ? env.RESEND_MAIL_READ_KEY : undefined);
   if (tenant?.id !== 'bestdealon' || !path.isAbsolute(dataDir || '') || !TOKEN.test(token || '') ||
@@ -86,7 +89,7 @@ function mountBestDealOnPrivate({ env = process.env, dataDir, tenant, bestDealOn
   if (fs.realpathSync(ns) !== ns || !fs.lstatSync(ns).isDirectory()) throw new Error('bdo_sitemail_data_directory');
   const { item, client } = scopedReader({ inboxId, address, key, fetchImpl });
   const mailbox = createMailbox({
-    env: { MAILBOX_ENC_KEY: enc }, client, noSchedule: true, fetchImpl: denied,
+    env: { MAILBOX_ENC_KEY: enc }, client, noSchedule: true, trackContentRevision: true, fetchImpl: denied,
     file: path.join(ns, 'mailbox.json'), phoneCatalog: inert, orderIndex: inert,
     fromAddress: address, siteName: 'Best Deal On',
   });
@@ -109,7 +112,7 @@ function mountBestDealOnPrivate({ env = process.env, dataDir, tenant, bestDealOn
     runnerFetch: denied,
   });
 
-  const agentCapabilities = Object.freeze({ automatic_review:false, send:false });
+  const agentCapabilities = Object.freeze({ automatic_review:false, send:false, local_review:reviewEnabled && reviewToken !== key });
   const short = (value, n) => (typeof value === 'string' ? value.slice(0,n) : '');
   const activeDraft = id => {
     if (!draft.test(id)) return null;
@@ -130,9 +133,31 @@ function mountBestDealOnPrivate({ env = process.env, dataDir, tenant, bestDealOn
       agent:short(x.bot,80) || null,
     }));
   };
+  const workflow = d => d.bdo_review && Array.isArray(d.bdo_review.history) ? d.bdo_review : {seq:0,history:[],state:d.status==='held'?'held':'pending_review'};
+  const revision = d => createHash('sha256').update(JSON.stringify([
+    d.id,d.reply_to_id,d.content_generation || '',d.subject,d.body,d.status,workflow(d).seq,
+  ])).digest('hex');
   const summary = (d,reviews) => ({
-    id:d.id, subject:short(d.subject,200), status:d.status, updated:d.updated,
-    reply_to_id:d.reply_to_id, review_count:reviews.length,
+    id:d.id,subject:short(d.subject,200),status:d.status,updated:d.updated,
+    reply_to_id:d.reply_to_id,review_count:reviews.length,
+    revision:revision(d),review_state:workflow(d).state,
+  });
+  const detail = (d,reviews) => ({
+    draft:{...summary(d,reviews),body:short(d.body,20000)},reviews,
+    versions:(Array.isArray(d.versions)?d.versions:[]).slice(-20).reverse().map(v=>({
+      at:short(v.at,40),subject:short(v.subject,200)||null,body:short(v.body,20000),status:short(v.status,24),
+    })),
+    decisions:workflow(d).history.slice(-30).map(e=>({
+      at:e.at,action:e.action,decision:e.decision||null,note:e.note,source:'owner-recorded',reviewed_revision:e.reviewed_revision,
+    })),
+    capabilities:agentCapabilities,
+    allowed_actions:agentCapabilities.local_review ? Object.keys(actions).filter(k=>actions[k].from.includes(workflow(d).state)) : [],
+  });
+  const actions = Object.freeze({
+    review:{ confirm:'REVIEW', from:['pending_review'] },
+    hold:{ confirm:'HOLD',from:['pending_review','awaiting_owner'] },
+    requeue:{ confirm:'REQUEUE',from:['held','approved'] },
+    approve:{ confirm:'APPROVE',from:['awaiting_owner'] },
   });
 
   async function route(req, res, u = new URL(req.url, 'https://localhost')) {
@@ -140,10 +165,13 @@ function mountBestDealOnPrivate({ env = process.env, dataDir, tenant, bestDealOn
     res.setHeader('Cache-Control', 'no-store');
     const reject = (code, error) => { reply(res, code, { error }); return true; };
     if (req.headers.origin !== undefined || req.headers['sec-fetch-mode'] !== undefined || req.headers['sec-fetch-site'] !== undefined) return reject(403, 'forbidden');
-    const auth = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization || '');
-    if (!auth || !timingSafeEqual(Buffer.from(auth[1]), Buffer.from(token))) return reject(401, 'unauthorized');
-
     const p = u.pathname.slice(PREFIX.length);
+    const decision = req.method === 'POST' && /^\/agent-inbox\/draft\/(d_[A-Za-z0-9_-]{4,80})\/(review|hold|requeue|approve)$/.exec(p);
+    if (decision && !agentCapabilities.local_review) return reject(404,'not_found');
+    const expectedToken = decision ? reviewToken : token;
+    const auth = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization || '');
+    if (!auth || !timingSafeEqual(Buffer.from(auth[1]), Buffer.from(expectedToken))) return reject(401, 'unauthorized');
+
     const read = req.method === 'GET';
     const m = /^\/mailbox\/message\/([^/]+)$/.exec(p);
     const sub = p.slice('/mailbox'.length);
@@ -162,7 +190,26 @@ function mountBestDealOnPrivate({ env = process.env, dataDir, tenant, bestDealOn
         const d = activeDraft(selected[1]);
         if (!d) return reject(404,'not_found');
         const reviews = reviewsFor(d);
-        reply(res,200,{draft:{...summary(d,reviews),body:short(d.body,20000)},reviews,capabilities:agentCapabilities}); return true;
+        reply(res,200,detail(d,reviews)); return true;
+      }
+      if (decision) {
+        const id=decision[1], action=decision[2], rule=actions[action];
+        const b=await body(req);
+        if (!TOKEN.test(b.revision || '') || typeof b.revision !== 'string' || b.confirm!==rule.confirm ||
+            Object.keys(b).some(k=>!['revision','confirm','note',...(action==='review'?['decision']:[])].includes(k)) ||
+            (action==='review' && !['pass','fail'].includes(b.decision)) ||
+            (b.note!==undefined && (typeof b.note!=='string' || b.note.length>1000))) return reject(400,'invalid_action');
+        const d=activeDraft(id);
+        if (!d) return reject(404,'not_found');
+        if (revision(d)!==b.revision) return reject(409,'draft_changed');
+        const work=workflow(d);
+        if (!rule.from.includes(work.state)) return reject(409,'review_transition_not_allowed');
+        const state = action==='approve'?'approved':action==='requeue'?'pending_review':action==='hold'||b.decision==='fail'?'held':'awaiting_owner';
+        const history = [...work.history,{at:mailbox.store.iso(),action,decision:b.decision||null,note:short(b.note,1000),
+          reviewed_revision:b.revision}].slice(-30);
+        const saved=mailbox.store.updateDraft(id,{bdo_review:{state,seq:work.seq+1,history}},
+          state==='held'?'held':'draft');
+        reply(res,200,{ok:true,delivery:'none',...detail(saved,reviewsFor(saved))}); return true;
       }
       if (read && p === '/mailbox/folder') {
         if (!['inbox','spam','trash','archive','drafts'].includes(u.searchParams.get('f') || 'inbox')) return reject(400, 'invalid_folder');
