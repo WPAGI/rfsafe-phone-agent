@@ -17,6 +17,17 @@ const adm = require('./admin');
 const { createOwner } = require('./owner');
 const { createOwnerApi } = require('./ownerapi'); // Best Deal On Bot extension: per-business read API // owner briefing module: inert unless tenant.owner_briefing.enabled
 
+async function readOpenAiVoiceBody(req) {
+  const chunks = [];
+  let length = 0;
+  for await (const piece of req) {
+    length += piece.length;
+    if (length > 32768) throw Object.assign(new Error('OpenAI voice body too large'), { status: 413 });
+    chunks.push(piece);
+  }
+  return Buffer.concat(chunks, length);
+}
+
 const CALL_END_TYPES = new Set(['realtime.call.ended', 'realtime.call.completed', 'realtime.call.failed']);
 
 function createApp(d) {
@@ -130,6 +141,42 @@ function createApp(d) {
     calls.set(callId, session);
     log('call.started', { tenant: tenant.id, call: callId, from: caller ? fp(caller) : 'withheld', afterHours });
   }
+
+  const bdoPilot = (() => {
+    if (d.mode !== 'live' || d.env?.BDO_VOICE_ROUTER_ENABLED !== '1') return null;
+    const { createProviderSetup, readOnlyPilotTools } = require('./bdo-provider-setup');
+    const setup = createProviderSetup({ env: d.env, findTenant: (num) => d.tenants.forNumber(num), callerIdFromSip, clock: d.clock });
+    if (!setup) return null;
+    const { createBdoVoiceRouter } = require('./bdo-voice-router');
+    const { createOpenAiInbound } = require('./bdo-openai-inbound');
+    const router = createBdoVoiceRouter({
+      enabled: true, number: setup.number, readTwilio,
+      accountSid: d.env.BDO_VOICE_TWILIO_ACCOUNT_SID || undefined,
+      providerFor: setup.providerFor, openAiProjectId: setup.projectId,
+      openAiReady: () => setup.openAiReady, issueOpenAiMarker: setup.issueOpenAiMarker,
+    });
+    const incoming = createOpenAiInbound({
+      enabled: setup.openAiReady, apiKey: setup.key, verifyWebhook: setup.verifyWebhook,
+      authorizeIncoming: setup.authorizeIncoming,
+      prepareCall: async ({ caller, tenant }) => {
+        const afterHours = !inHours(tenant.hours, now());
+        const known = knownCallerFor(tenant, caller);
+        const { returningCallerFor, last4, welcomeBack, toolDetail } = require('./xai');
+        const returning = returningCallerFor(tenant, caller, d.newsletter, await bdoSiteProfile(tenant, caller, bdoSite));
+        const greeting = known
+          ? (returning?.firstName ? `Hi ${returning.firstName}, how can I help you?` : known.greeting || `Hi ${known.name}, how can I help you?`)
+          : returning ? welcomeBack(returning, tenant) : tenant.disclosure.replace('{name}', tenant.name);
+        const instructions = buildInstructions(tenant, { afterHours, callerLast4: last4(caller), known, returning })
+          + '\nThis is an inbound test with lookup tools only. Do not offer or claim to send a text or email, take a message, transfer, place an order, or change records. Say these actions are unavailable in this test if asked.';
+        const callControl = { refer: async () => ({ ok: false }), hangup: async () => ({ ok: false }) };
+        return { afterHours, instructions, voice: 'marin', greeting,
+          tools: readOnlyPilotTools(owner.wrapTools(tenant, caller, toolsFor(tenant, callControl))),
+          maxSeconds: Math.min(Number(tenant.max_call_seconds) || 120, 120), toolDetail };
+      },
+      onError: (phase) => log('bdo.voice_pilot_error', { phase }),
+    });
+    return { router, incoming };
+  })();
 
   async function twilioStatus(req, res) {
     const { params, tenant, ok } = await readTwilio(req);
@@ -545,6 +592,11 @@ function createApp(d) {
       if (u.pathname.startsWith('/bdo/')) return await bdoVerify.route(req, res, u);
       if (u.pathname.startsWith('/api/owner/v1/')) return await ownerApi.route(req, res, u);
       if (u.pathname.startsWith('/twilio/owner/')) return await owner.route(req, res, u, (t, params) => verifyTenantTwilio(t, sec, d.publicBaseUrl + req.url, params, req.headers));
+      if (bdoPilot && req.method === 'POST' && u.pathname === '/twilio/voice/router') return await bdoPilot.router(req, res);
+      if (bdoPilot && req.method === 'POST' && req.url === '/openai/bdo/voice/incoming') {
+        const { status, body } = await bdoPilot.incoming.handle({ rawBody: await readOpenAiVoiceBody(req), headers: req.headers });
+        return json(res, status, body);
+      }
       if (req.method === 'POST' && u.pathname === '/xai/webhook') return await xaiWebhook(req, res);
       if (req.method === 'POST' && u.pathname === '/twilio/sms') return await twilioSms(req, res);
       if (req.method === 'POST' && u.pathname === '/twilio/sms/status') return await twilioStatus(req, res);
