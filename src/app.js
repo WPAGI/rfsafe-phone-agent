@@ -16,6 +16,9 @@ const ob = require('./onboarding');
 const adm = require('./admin');
 const { createOwner } = require('./owner');
 const { createOwnerApi } = require('./ownerapi'); // Best Deal On Bot extension: per-business read API // owner briefing module: inert unless tenant.owner_briefing.enabled
+const { ADMIN_PATH: BDO_VOICE_ADMIN_PATH, createBdoVoiceAdmin, createProviderKeyCheck } = require('./bdo-voice-admin');
+const { createManagedVoice } = require('./bdo-managed-voice');
+const { APPROVAL_PATH: BDO_VOICE_TEST_APPROVAL_PATH, createBdoOwnerTestRoute } = require('./bdo-owner-test-route');
 
 async function readOpenAiVoiceBody(req) {
   const chunks = [];
@@ -47,8 +50,24 @@ function createApp(d) {
   // Best Deal On Verify by call + inbound claims (src/bdoverify.js). Flags default OFF; tenant bestdealon only.
   const bdo = require('./bdoverify');
   const bdoSite = d.bdoSite || new bdo.BdoSite({ url: (d.env || {}).BDO_SITE_URL, secret: (d.env || {}).BDO_CALLBOT_SHARED_SECRET });
-  const toolsFor = (t, callControl) => new Tools(t, { kbFor: d.kbFor, shopifyFor: d.shopifyFor, smsFor: d.smsFor, consent: d.consent, callControl: callControl || d.callControlFor(t), notify, approvals, log, now, rateLimit: d.rateLimit, websiteFetch: d.websiteFetch, sarFor: d.sarFor, emailFor: d.emailFor, emailLogFile: d.emailLogFile, sentMessages: d.sentMessages, kbGapFile: d.kbGapFile, newsletter: d.newsletter, env: d.env || {}, bdoSite });
+  const toolsFor = (t, callControl, { ownerTest = false } = {}) => new Tools(t, { kbFor: d.kbFor, shopifyFor: d.shopifyFor, smsFor: d.smsFor, consent: d.consent, callControl: callControl || d.callControlFor(t), notify, approvals, log, now, rateLimit: d.rateLimit, websiteFetch: d.websiteFetch, sarFor: d.sarFor, emailFor: d.emailFor, emailLogFile: d.emailLogFile, sentMessages: d.sentMessages, kbGapFile: d.kbGapFile, newsletter: ownerTest ? null : d.newsletter, env: d.env || {}, bdoSite });
   const sec = (t, name) => resolveSecret(t, name, { env: d.env, store: d.secrets });
+  const bdoVoiceEnv = d.env || {};
+  const bdoVoiceTenant = d.tenants.get?.('bestdealon');
+  let bdoVoiceAdmin = null;
+  const managedBdoRouting = bdoVoiceEnv.BDO_VOICE_ADMIN_MANAGED_ROUTING === '1';
+  const managedBdoVoice = d.mode === 'live' && (bdoVoiceEnv.BDO_VOICE_ADMIN_ENABLED === '1' || managedBdoRouting)
+    ? createManagedVoice({ env:bdoVoiceEnv, tenant:bdoVoiceTenant,
+    getVoiceAdmin: () => bdoVoiceAdmin, callerIdFromSip, clock:d.clock,
+    grokSigningReady: !!(bdoVoiceTenant && sec(bdoVoiceTenant, 'xai_webhook_secret')),
+  }) : null;
+  if (d.mode === 'live' && bdoVoiceEnv.BDO_VOICE_ADMIN_ENABLED === '1') {
+    bdoVoiceAdmin = createBdoVoiceAdmin({ enabled:true, tenant:bdoVoiceTenant, dataDir:d.dataDir,
+      authToken:bdoVoiceEnv.BDO_VOICE_ADMIN_TOKEN, encryptionSecret:bdoVoiceEnv.BDO_VOICE_ADMIN_ENCRYPTION_KEY,
+      validateKey:d.bdoVoiceKeyCheck || createProviderKeyCheck({ projectId:bdoVoiceEnv.BDO_OPENAI_PROJECT_ID }),
+      readyFor:provider => managedBdoVoice?.readyFor(provider) === true, clock:d.clock });
+  }
+  const managedGrokClaims = new Map();
   const bdoVerify = bdo.createBdoVerify({ env: d.env || {}, tenants: d.tenants, log, driver: d.bdoCallDriver, site: bdoSite, publicBaseUrl: d.publicBaseUrl,
     verifyTwilio: (t, params, req) => verifyTenantTwilio(t, sec, d.publicBaseUrl + req.url, params, req.headers) });
   const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(obj)); };
@@ -105,8 +124,19 @@ function createApp(d) {
       return json(res, 200, { ok: true });
     }
     if (ev.type !== 'realtime.call.incoming') return json(res, 200, { ignored: ev.type });
+    const bound = managedBdoRouting && tenant.id === 'bestdealon'
+      ? managedBdoVoice?.bindIncoming('grok', ev.data, callId) : null;
+    if (bound?.present && (!bound.auth || bound.auth.tenant !== tenant)) return json(res, 403, { error:'voice_route_not_bound' });
+    const routedGrokKey = bound?.auth?.apiKey;
+    if (routedGrokKey) {
+      const timestamp = d.clock ? d.clock() : Date.now();
+      for (const [id, until] of managedGrokClaims) if (until <= timestamp) managedGrokClaims.delete(id);
+      if (calls.has(callId) || managedGrokClaims.has(callId)) return json(res, 200, { accepted:true });
+      if (managedGrokClaims.size >= 2048) return json(res, 503, { error:'voice_busy' });
+      managedGrokClaims.set(callId, timestamp + 120000);
+    }
     // Outbound owner briefing bridged to Grok: only with a valid one-time token; otherwise normal inbound.
-    const oc = owner.claimGrokCall(tenant, ev.data || {});
+    const oc = !routedGrokKey && owner.claimGrokCall(tenant, ev.data || {});
     if (oc && oc.ok) {
       json(res, 200, { accepted: true });
       const ws = await d.openRealtime(tenant, callId);
@@ -126,10 +156,10 @@ function createApp(d) {
     if (caller) d.consent.record(tenant.id, caller, 'inbound'); // calling first = opt-in to replies with requested links
     json(res, 200, { accepted: true });
     const profileP = bdoSiteProfile(tenant, caller, bdoSite); // Best Deal On only; runs while the realtime socket opens
-    const ws = await d.openRealtime(tenant, callId);
+    const ws = await d.openRealtime(tenant, callId, routedGrokKey);
     const siteProfile = await profileP;
     const afterHours = !inHours(tenant.hours, now());
-    const cc = d.callControlFor(tenant);
+    const cc = d.callControlFor(tenant, routedGrokKey);
     const session = new CallSession({ ws, tenant, callId, caller, tools: owner.wrapTools(tenant, caller, toolsFor(tenant, cc)), afterHours, log, newsletter: d.newsletter, siteProfile,
       onEnd: (summary, transcript) => {
         calls.delete(callId);
@@ -154,11 +184,20 @@ function createApp(d) {
       accountSid: d.env.BDO_VOICE_TWILIO_ACCOUNT_SID || undefined,
       providerFor: setup.providerFor, openAiProjectId: setup.projectId,
       openAiReady: () => setup.openAiReady, issueOpenAiMarker: setup.issueOpenAiMarker,
+      managedRouteForCall: managedBdoRouting ? params => managedBdoVoice?.routeForCall(params) : undefined,
+      safeFallback: voiceTwiml,
     });
+    const ownerTest = managedBdoRouting && bdoVoiceAdmin && managedBdoVoice?.verifyOpenAi
+      ? createBdoOwnerTestRoute({ enabled: bdoVoiceEnv.BDO_VOICE_OWNER_SEND_TEST_ENABLED === '1',
+        ownerCaller:bdoVoiceEnv.BDO_OWNER_TEST_CALLER, emailRecipient:bdoVoiceEnv.BDO_OWNER_TEST_EMAIL,
+        authToken:bdoVoiceEnv.BDO_VOICE_ADMIN_TOKEN, clock:d.clock }) : null;
     const incoming = createOpenAiInbound({
-      enabled: setup.openAiReady, apiKey: setup.key, verifyWebhook: setup.verifyWebhook,
-      authorizeIncoming: setup.authorizeIncoming,
-      prepareCall: async ({ caller, tenant }) => {
+      enabled: managedBdoRouting ? !!managedBdoVoice?.verifyOpenAi : setup.openAiReady,
+      apiKey: managedBdoRouting ? undefined : setup.key, keyFromAuthorization:managedBdoRouting,
+      verifyWebhook: managedBdoRouting ? managedBdoVoice?.verifyOpenAi : setup.verifyWebhook,
+      authorizeIncoming: managedBdoRouting ? (data, { callId }) => managedBdoVoice?.bindIncoming('openai', data, callId).auth : setup.authorizeIncoming,
+      clock:d.clock,
+      prepareCall: async ({ caller, tenant }, { callId }) => {
         const afterHours = !inHours(tenant.hours, now());
         const known = knownCallerFor(tenant, caller);
         const { returningCallerFor, last4, welcomeBack, toolDetail } = require('./xai');
@@ -166,16 +205,21 @@ function createApp(d) {
         const greeting = known
           ? (returning?.firstName ? `Hi ${returning.firstName}, how can I help you?` : known.greeting || `Hi ${known.name}, how can I help you?`)
           : returning ? welcomeBack(returning, tenant) : tenant.disclosure.replace('{name}', tenant.name);
-        const instructions = buildInstructions(tenant, { afterHours, callerLast4: last4(caller), known, returning })
-          + '\nThis is an inbound test with lookup tools only. Do not offer or claim to send a text or email, take a message, transfer, place an order, or change records. Say these actions are unavailable in this test if asked.';
         const callControl = { refer: async () => ({ ok: false }), hangup: async () => ({ ok: false }) };
-        return { afterHours, instructions, voice: 'marin', greeting,
+        const testSetup = ownerTest?.forCall({ tenant, caller, callId,
+          deliveryTools: toolsFor(tenant, callControl, { ownerTest:true }), emailReady:typeof d.emailFor === 'function' });
+        const instructions = buildInstructions(tenant, { afterHours, callerLast4: last4(caller), known, returning })
+          + '\nThis is an inbound test. Do not take a message, transfer, place an order, change records, or offer to enroll anyone in a newsletter.'
+          + (testSetup
+            ? ' If the caller requests a test text or email, use only the corresponding send_owner_test tool after separate approval in authenticated Admin. Do not ask for phone numbers or addresses. Say it was sent only if the tool reports sent:true, and never claim arrival.'
+            : ' Lookup only: do not offer or claim to send a text or email. Say these actions are unavailable in this test if asked.');
+        return { afterHours, instructions, voice: 'marin', greeting, ...testSetup,
           tools: readOnlyPilotTools(owner.wrapTools(tenant, caller, toolsFor(tenant, callControl))),
           maxSeconds: Math.min(Number(tenant.max_call_seconds) || 120, 120), toolDetail };
       },
       onError: (phase) => log('bdo.voice_pilot_error', { phase }),
     });
-    return { router, incoming };
+    return { router, incoming, ownerTest };
   })();
 
   async function twilioStatus(req, res) {
@@ -576,6 +620,12 @@ function createApp(d) {
   const handler = async (req, res) => {
     const u = new URL(req.url, 'http://x');
     try {
+      if (u.pathname === BDO_VOICE_TEST_APPROVAL_PATH) {
+        return bdoPilot?.ownerTest ? await bdoPilot.ownerTest.route(req,res) : json(res,404,{error:'not_found'});
+      }
+      if (u.pathname === BDO_VOICE_ADMIN_PATH) {
+        return bdoVoiceAdmin ? await bdoVoiceAdmin.route(req, res) : json(res, 404, { error:'not_found' });
+      }
       if (req.method === 'GET' && u.pathname === '/') return html(res, 200, renderLanding());
       if (req.method === 'GET' && (u.pathname === '/privacy' || u.pathname === '/privacy-policy')) return html(res, 200, require('./legal').renderPrivacy(legalTenant()));
       if (req.method === 'GET' && (u.pathname === '/terms' || u.pathname === '/terms-of-service')) return html(res, 200, require('./legal').renderTerms(legalTenant()));

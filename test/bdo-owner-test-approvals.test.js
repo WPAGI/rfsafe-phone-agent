@@ -1,0 +1,43 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createBdoOwnerTestApprovals } = require('../src/bdo-owner-test-approvals');
+const caller = '+12025550111', email = 'owner@example.com';
+const call = { tenantId: 'bestdealon', callId: 'rtc_mock_123', caller };
+const sms = { ...call, channel: 'sms', recipient: caller };
+const mail = { ...call, channel: 'email', recipient: email };
+const opts = { ownerCaller: caller, emailRecipient: email };
+test('trusted owner call grants exact, separate, one-use delivery approvals', () => {
+  const ledger = createBdoOwnerTestApprovals(opts);
+  assert.equal(ledger.approve(call, ['sms']), false);
+  assert.equal(ledger.registerCall(call), true);
+  assert.equal(ledger.consumeApproval(sms), null);
+  assert.equal(ledger.approve(call, ['sms', 'email']), true);
+  assert.equal(ledger.consumeApproval({ ...sms, recipient: '+12025550112' }), null);
+  assert.equal(ledger.consumeApproval(sms).source, 'authenticated_owner_admin');
+  assert.equal(ledger.consumeApproval(sms), null);
+  assert.equal(ledger.approve(call, ['sms']), false);
+  assert.equal(ledger.consumeApproval(mail).recipient, email);
+});
+test('wrong caller, tenant, call ID and unsupported channels are rejected', () => {
+  const ledger = createBdoOwnerTestApprovals(opts);
+  assert.equal(ledger.registerCall({ ...call, caller: '+12025550112' }), false);
+  assert.equal(ledger.registerCall({ ...call, tenantId: 'elsewhere' }), false);
+  assert.equal(ledger.registerCall(call), true);
+  assert.equal(ledger.approve(call, ['fax']), false);
+  assert.equal(ledger.approve({ ...call, callId: 'other_call' }, ['sms']), false);
+  assert.equal(ledger.approve(call, ['sms', 'sms']), false);
+});
+test('expiry, hang-up and restart fail closed', () => {
+  let now = 1000;
+  const config = { ...opts, clock: () => now };
+  const ledger = createBdoOwnerTestApprovals(config);
+  assert.equal(ledger.registerCall(call), true);
+  assert.equal(ledger.approve(call, ['sms', 'email']), true);
+  assert.equal(createBdoOwnerTestApprovals(config).consumeApproval(mail), null);
+  now += 120000;
+  assert.equal(ledger.consumeApproval(mail), null);
+  assert.equal(ledger.closeCall(call), true);
+  assert.equal(ledger.approve(call, ['email']), false);
+  assert.equal(ledger.registerCall(call), false);
+});

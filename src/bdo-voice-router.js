@@ -24,7 +24,7 @@ function finish(res, status, body = '') {
 }
 
 function createBdoVoiceRouter(options = {}) {
-  const { enabled, number, readTwilio, accountSid, openAiProjectId, issueOpenAiMarker,
+  const { enabled, number, readTwilio, accountSid, openAiProjectId, issueOpenAiMarker, managedRouteForCall, safeFallback,
     providerFor = () => 'grok', openAiReady = () => false, grokNumber = number } = options;
   return async function bdoVoiceRouter(req, res) {
     if (enabled !== true || req.url !== ROUTE || req.method !== 'POST') return finish(res, 404);
@@ -48,12 +48,25 @@ function createBdoVoiceRouter(options = {}) {
         !CALL_SID.test(params.CallSid || '') || (accountSid != null && params.AccountSid !== accountSid)) {
       return finish(res, 403);
     }
+    const grokUri = 'sip:' + grokNumber + '@sip.voice.x.ai;transport=tls';
+    const openAiUri = () => 'sip:' + openAiProjectId + '@sip.api.openai.com;transport=tls;secure=true';
+    const dial = (uri) => finish(res, 200, '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<Response><Dial answerOnBridge="true" timeout="20"><Sip>' + escapeXml(uri) + '</Sip></Dial></Response>');
+    if (typeof managedRouteForCall === 'function') {
+      const fallback = () => typeof safeFallback === 'function' ? finish(res, 200, safeFallback(tenant)) : finish(res, 503);
+      let bound;
+      try { bound = await managedRouteForCall(params); } catch { return fallback(); }
+      if (!bound || typeof bound.marker !== 'string' || !MARKER.test(bound.marker)) return fallback();
+      const suffix = '?X-BDO-Route=' + encodeURIComponent(bound.marker);
+      if (bound.provider === 'grok') return dial(grokUri + suffix);
+      if (bound.provider === 'openai' && PROJECT_ID.test(openAiProjectId || '')) return dial(openAiUri() + suffix);
+      return fallback();
+    }
     let selected;
     try { selected = await providerFor(tenant); } catch { return finish(res, 503); }
     if (selected == null) selected = 'grok';
     if (selected !== 'grok' && selected !== 'openai') return finish(res, 503);
 
-    const grokUri = 'sip:' + grokNumber + '@sip.voice.x.ai;transport=tls';
     let uri = grokUri;
     if (selected === 'openai' && typeof openAiReady === 'function' &&
         typeof issueOpenAiMarker === 'function' && E164.test(params.From || '') &&
@@ -66,8 +79,7 @@ function createBdoVoiceRouter(options = {}) {
           if (typeof marker === 'string' && MARKER.test(marker)) {
             // Twilio's secure=true opts its outgoing leg into TLS and SRTP.
             // Preserve that protection for OpenAI rather than silently retrying clear audio.
-            uri = 'sip:' + openAiProjectId + '@sip.api.openai.com;transport=tls;secure=true' +
-              '?X-BDO-Route=' + encodeURIComponent(marker);
+            uri = openAiUri() + '?X-BDO-Route=' + encodeURIComponent(marker);
           }
         }
       } catch {
@@ -76,9 +88,7 @@ function createBdoVoiceRouter(options = {}) {
     }
     // No callerId override: keep Twilio's incoming caller ID behavior, including
     // withheld callers to Grok. Never copy request fields into routing destinations.
-    return finish(res, 200, '<?xml version="1.0" encoding="UTF-8"?>' +
-      '<Response><Dial answerOnBridge="true" timeout="20"><Sip>' +
-      escapeXml(uri) + '</Sip></Dial></Response>');
+    return dial(uri);
   };
 }
 

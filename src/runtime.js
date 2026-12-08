@@ -62,11 +62,11 @@ function buildDeps({ mode, env = process.env, tenantsDir, dataDir, log }) {
   const liveEmail = mode === 'live' ? new ResendEmail({ apiKey: env.RESEND_API_KEY, fetchImpl: liveFetch, allowOnly: env.PA_EMAIL_ALLOW_ONLY || null }) : null;
   const emailFor = () => (mode === 'live' ? liveEmail : mockEmail);
   const mockCC = new mocks.MockCallControl();
-  const callControlFor = () => (mode === 'live' ? new XaiCallControl({ apiKey: env.XAI_API_KEY, fetchImpl: liveFetch }) : mockCC);
-  const openRealtime = async (t, callId) => {
+  const callControlFor = (t, routedKey) => (mode === 'live' ? new XaiCallControl({ apiKey: t?.id === 'bestdealon' && routedKey || env.XAI_API_KEY, fetchImpl: liveFetch }) : mockCC);
+  const openRealtime = async (t, callId, routedKey) => {
     if (mode !== 'live') return new mocks.MockRealtimeWs();
     // Node >= 22 global WebSocket (undici) accepts a non-standard { headers } init. VERIFY on first live test.
-    const ws = new WebSocket(`wss://api.x.ai/v1/realtime?call_id=${encodeURIComponent(callId)}`, { headers: { Authorization: 'Bearer ' + env.XAI_API_KEY } });
+    const ws = new WebSocket(`wss://api.x.ai/v1/realtime?call_id=${encodeURIComponent(callId)}`, { headers: { Authorization: 'Bearer ' + (t?.id === 'bestdealon' && routedKey || env.XAI_API_KEY) } });
     const { EventEmitter } = require('events'); const em = new EventEmitter(); const q = [];
     ws.addEventListener('open', () => { for (const s of q.splice(0)) ws.send(s); });
     ws.addEventListener('message', (e) => em.emit('message', Buffer.from(typeof e.data === 'string' ? e.data : new Uint8Array(e.data))));
@@ -86,7 +86,7 @@ function buildDeps({ mode, env = process.env, tenantsDir, dataDir, log }) {
   // Build each tenant's KB index right after boot (~3 s for the full wiki) so the first caller does not wait.
   if (mode === 'live') setTimeout(() => { for (const t of tenants.list()) { try { kbFor(t); } catch { /* logged on use */ } } }, 0).unref();
   return {
-    mode, tenants, secrets, consent, env, kbFor, shopifyFor, smsFor, callControlFor, openRealtime, notify, log: usageLog,
+    mode, tenants, secrets, consent, env, kbFor, shopifyFor, smsFor, callControlFor, openRealtime, notify, log: usageLog, dataDir,
     readiness, callLog: path.join(dataDir, 'calls.jsonl'),
     callRecords, usage, usageTokens, usageSnapshotFile: path.join(dataDir, 'usage-snapshot.json'),
     newsletterFile: path.join(dataDir, 'newsletter.jsonl'),

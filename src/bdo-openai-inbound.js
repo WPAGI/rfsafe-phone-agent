@@ -28,21 +28,95 @@ function createOpenAiVerifier(secret, { clock = Date.now } = {}) {
 // helper works on supported Node builds with undici's custom-headers constructor.
 function openNodeSocket(url, headers) { return new WebSocket(url, { headers }); }
 
-function createOpenAiInbound({ enabled = false, apiKey, verifyWebhook, authorizeIncoming, prepareCall,
+const LOOKUP_TOOLS = new Set(['kb_answer', 'product_search', 'website_lookup']);
+const OWNER_SEND = Object.freeze({ send_owner_test_sms: 'sms', send_owner_test_email: 'email' });
+const E164 = /^\+[1-9]\d{7,14}$/;
+const EMAIL = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
+const TEST_URL = 'https://bestdealon.app/';
+const APPROVAL_WINDOW_MS = 120000;
+const SEND_NOT_AVAILABLE = () => ({ ok: false, sent: false, error: 'owner_test_not_available' });
+
+// Only trusted application config can supply ownerTestSend. The model sees two
+// argument-less capabilities, never credentials, recipients or approval data.
+function restrictPilotTools(tools, policy, auth, id, clock) {
+  const readDefs = tools.definitions().filter(def => LOOKUP_TOOLS.has(def?.name));
+  const caller = auth.caller;
+  const sms = policy?.smsRecipient;
+  const email = policy?.emailRecipient;
+  const eligible = policy?.enabled === true && typeof caller === 'string' && E164.test(caller)
+    && caller === policy.ownerCaller && sms === caller && typeof email === 'string'
+    && email.length <= 254 && EMAIL.test(email) && auth.tenant.id === 'bestdealon'
+    && typeof policy.consumeApproval === 'function' && typeof policy.deliveryTools?.ctxCall === 'function';
+  const allowSms = eligible && (policy.channels === undefined || policy.channels.includes('sms')) && auth.tenant.sms_enabled === true
+    && !(auth.tenant.approval_mode && !auth.tenant.instant_link_reply);
+  const allowEmail = eligible && (policy.channels === undefined || policy.channels.includes('email')) && auth.tenant.email_enabled === true;
+  const defs = readDefs.concat(Object.entries(OWNER_SEND)
+    .filter(([, channel]) => channel === 'sms' ? allowSms : allowEmail)
+    .map(([name, channel]) => ({ type: 'function', name,
+      description: 'Send one fixed Best Deal On test ' + channel + ' to the configured owner after separate authenticated owner approval. Invoke only when requested. Say it was sent only if sent is true.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false } })));
+  const busy = new Set(), attempted = new Set();
+  return {
+    definitions: () => defs,
+    ctxCall: (ctx) => ({ run: async (name, args) => {
+      if (LOOKUP_TOOLS.has(name)) return tools.ctxCall(ctx).run(name, args);
+      if (!Object.hasOwn(OWNER_SEND, name) || !args || typeof args !== 'object' || Array.isArray(args)
+          || Object.keys(args).length || ctx.closed) return SEND_NOT_AVAILABLE();
+      const channel = OWNER_SEND[name];
+      if (!(channel === 'sms' ? allowSms : allowEmail) || busy.has(channel) || attempted.has(channel)) {
+        return SEND_NOT_AVAILABLE();
+      }
+      busy.add(channel);
+      try {
+        const recipient = channel === 'sms' ? sms : email;
+        const scope = Object.freeze({ tenantId: auth.tenant.id, callId: id, caller, channel, recipient });
+        const approval = await policy.consumeApproval(scope);
+        const now = clock();
+        if (!approval || approval.source !== 'authenticated_owner_admin'
+            || Object.keys(scope).some(key => approval[key] !== scope[key])
+            || !Number.isFinite(approval.approvedAt) || !Number.isFinite(approval.expiresAt)
+            || approval.approvedAt > now || approval.expiresAt <= now
+            || approval.expiresAt - approval.approvedAt > APPROVAL_WINDOW_MS || ctx.closed) return SEND_NOT_AVAILABLE();
+
+        attempted.add(channel); // one attempt, even if delivery outcome is ambiguous
+        // deliveryTools is a dedicated instance of the existing handlers configured
+        // without newsletter effects. No unapproved model-supplied payload is forwarded.
+        const transport = policy.deliveryTools.ctxCall(ctx);
+        const confirmed = channel === 'sms'
+          ? await transport.run('set_text_number', { use_caller_id: true })
+          : await transport.run('set_email_address', { email, caller_said_yes: true });
+        if (ctx.closed || clock() >= approval.expiresAt || confirmed?.ok !== true || confirmed?.confirmed !== true) {
+          return SEND_NOT_AVAILABLE();
+        }
+        const sent = channel === 'sms'
+          ? await transport.run('send_link_sms', { url: TEST_URL, news_optin: false })
+          : await transport.run('send_email', { urls: [TEST_URL], topic: 'Best Deal On owner test', newsletter_optin: false });
+        if (sent?.ok === true && sent?.sent === true) return { ok: true, sent: true };
+        return { ok: false, sent: false, error: 'owner_test_delivery_unconfirmed' };
+      } catch {
+        return { ok: false, sent: false, error: 'owner_test_delivery_unconfirmed' };
+      } finally {
+        busy.delete(channel);
+      }
+    } }),
+  };
+}
+
+function createOpenAiInbound({ enabled = false, apiKey, keyFromAuthorization = false, verifyWebhook, authorizeIncoming, prepareCall,
   fetchImpl = globalThis.fetch, openSocket = openNodeSocket, onError = () => {}, clock = Date.now } = {}) {
   const seenEvents = new Map(), seenCalls = new Map();
   const outcome = (status, body) => ({ status, body });
   const report = (code) => { try { onError(code); } catch { /* never let logging change call flow */ } };
-  const authHeaders = () => ({ Authorization: 'Bearer ' + apiKey });
-  async function action(id, actionName, payload) {
+  const authHeaders = (callKey) => ({ Authorization: 'Bearer ' + callKey });
+  async function action(id, actionName, callKey, payload) {
     const response = await fetchImpl(API + id + '/' + actionName, {
-      method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      method: 'POST', headers: { ...authHeaders(callKey), 'Content-Type': 'application/json' },
       body: JSON.stringify(payload ?? {}), redirect: 'error', signal: AbortSignal.timeout(3500),
     });
     if (!response.ok) throw new Error('openai_' + actionName + '_failed');
   }
 
-  function startSideband(ws, id, auth, call, defs, maxSeconds) {
+  function startSideband(ws, id, auth, call, defs, maxSeconds, callKey) {
     const ctx = { channel: 'voice', caller: auth.caller ?? null, tenant: auth.tenant, callId: id,
       afterHours: !!call.afterHours, transcript: [], events: [], started: clock(), closed: false };
     const known = new Set(defs.map(d => d.name));
@@ -53,7 +127,7 @@ function createOpenAiInbound({ enabled = false, apiKey, verifyWebhook, authorize
       if (ctx.closed) return;
       ctx.closed = true; clearTimeout(handshakeTimer); clearTimeout(timer);
       try { ws.close(); } catch {}
-      if (hangup) void action(id, 'hangup').catch(() => report('hangup_failed'));
+      if (hangup) void action(id, 'hangup', callKey).catch(() => report('hangup_failed'));
       try { Promise.resolve(call.onEnd?.(ctx, reason)).catch(() => report('end_hook_failed')); } catch { report('end_hook_failed'); }
     };
     const handshakeTimer = setTimeout(() => finish('sideband_open_timeout', true), 5000);
@@ -65,7 +139,10 @@ function createOpenAiInbound({ enabled = false, apiKey, verifyWebhook, authorize
       connected = true; clearTimeout(handshakeTimer);
       try { send({ type: 'response.create', response: { output_modalities: ['audio'],
         instructions: 'Say this opening to the caller now, verbatim: ' + JSON.stringify(call.greeting) } }); }
-      catch { finish('greeting_failed', true); }
+      catch { finish('greeting_failed', true); return; }
+      if (!ctx.closed) {
+        try { call.onReady?.(ctx); } catch { report('ready_hook_failed'); }
+      }
     };
     ws.addEventListener('open', ready);
     ws.addEventListener('error', () => finish('sideband_error', true));
@@ -121,7 +198,7 @@ function createOpenAiInbound({ enabled = false, apiKey, verifyWebhook, authorize
 
   return {
     async handle({ rawBody, headers = {} }) {
-      if (!enabled || typeof apiKey !== 'string' || !apiKey.trim() || typeof verifyWebhook !== 'function' ||
+      if (!enabled || (!keyFromAuthorization && (typeof apiKey !== 'string' || !apiKey.trim())) || typeof verifyWebhook !== 'function' ||
         typeof authorizeIncoming !== 'function' || typeof prepareCall !== 'function') return outcome(404, { ok: false });
       if (!Buffer.isBuffer(rawBody) || rawBody.length > MAX_BODY) return outcome(400, { ok: false });
       const eventId = headers['webhook-id'];
@@ -150,7 +227,13 @@ function createOpenAiInbound({ enabled = false, apiKey, verifyWebhook, authorize
             (auth.caller != null && (typeof auth.caller !== 'string' || !/^\+[1-9]\d{7,14}$/.test(auth.caller)))) {
           return outcome(200, { ignored: true });
         }
-        const call = await prepareCall(auth, { eventId, callId: id });
+        const callKey = keyFromAuthorization ? auth.apiKey : apiKey;
+        if (typeof callKey !== 'string' || !callKey.trim()) return outcome(200, { ignored: true });
+        const callAuth = { tenant:auth.tenant, caller:auth.caller };
+        const configuredCall = await prepareCall(callAuth, { eventId, callId: id });
+        const call = configuredCall && { ...configuredCall, tools: typeof configuredCall.tools?.definitions === 'function'
+          && typeof configuredCall.tools.ctxCall === 'function'
+          ? restrictPilotTools(configuredCall.tools, configuredCall.ownerTestSend, callAuth, id, clock) : null };
         if (typeof call?.instructions !== 'string' || !call.instructions.trim() ||
           typeof call.voice !== 'string' || !call.voice.trim() ||
           typeof call.greeting !== 'string' || !call.greeting.trim() ||
@@ -158,15 +241,15 @@ function createOpenAiInbound({ enabled = false, apiKey, verifyWebhook, authorize
         const defs = call.tools.definitions();
         if (!Array.isArray(defs) || defs.some(d => d?.type !== 'function' || typeof d.name !== 'string')) throw new Error('invalid_tools');
         const maxSeconds = Math.min(600, Math.max(1, Number(call.maxSeconds) || 180));
-        await action(id, 'accept', { type: 'realtime', model: MODEL, instructions: call.instructions,
+        await action(id, 'accept', callKey, { type: 'realtime', model: MODEL, instructions: call.instructions,
           output_modalities: ['audio'], audio: { input: { transcription: { model: 'gpt-4o-mini-transcribe' } },
             output: { voice: call.voice } }, tools: defs });
         try {
-          const ws = await openSocket('wss://api.openai.com/v1/realtime?call_id=' + encodeURIComponent(id), authHeaders());
-          startSideband(ws, id, auth, call, defs, maxSeconds);
+          const ws = await openSocket('wss://api.openai.com/v1/realtime?call_id=' + encodeURIComponent(id), authHeaders(callKey));
+          startSideband(ws, id, callAuth, call, defs, maxSeconds, callKey);
         } catch {
           report('sideband_setup_failed');
-          void action(id, 'hangup').catch(() => report('hangup_failed'));
+          void action(id, 'hangup', callKey).catch(() => report('hangup_failed'));
         }
         return outcome(200, { accepted: true });
       } catch {
