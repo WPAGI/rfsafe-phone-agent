@@ -93,6 +93,19 @@ class TenantRegistry {
   get(id) { return this.byId.get(id) || null; }
   forNumber(num) { const id = this.byNumber.get(normNumber(num)); return id ? this.byId.get(id) : null; }
   save(t) { if (!this.dir) return; fs.writeFileSync(path.join(this.dir, this.files.get(t.id) || (t.id + '.json')), JSON.stringify(t, null, 2)); } // rewrite the file it was loaded from, so a save never leaves two files claiming one number
+  // Explicit durable save for guarded BDO configuration writes. Existing callers of save() are unchanged.
+  saveAtomic(t) {
+    if (!this.dir || !this.files.has(t.id) || !this.byId.has(t.id)) throw Error('tenant_storage_unavailable');
+    const out = path.join(this.dir, this.files.get(t.id));
+    const tmp = out + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
+    const fd = fs.openSync(tmp, 'wx', 0o600);
+    try {
+      try { fs.writeFileSync(fd, JSON.stringify(t, null, 2)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      fs.renameSync(tmp, out);
+      const dir = fs.openSync(this.dir, 'r');
+      try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+    } finally { try { fs.unlinkSync(tmp); } catch {} }
+  }
   list() { return [...this.byId.values()]; }
 }
 

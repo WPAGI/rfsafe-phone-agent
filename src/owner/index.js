@@ -2,6 +2,8 @@
 // Owner briefing module: daily briefing call, emergency alerts, on-demand "what happened today",
 // and live-transfer fallback. Isolated: every entry point is a no-op unless tenant.owner_briefing.enabled === true.
 const fs = require('fs'); const path = require('path');
+const {randomBytes} = require('node:crypto');
+const {FeedbackStore, redactFeedback, FEEDBACK_QUESTION} = require('./bdo-feedback');
 const C = require('./config'); const { PinStore } = require('./pin'); const S = require('./summary'); const A = require('./alerts');
 const { TwilioVoiceRest, MockVoice } = require('./voice');
 const { OwnerTokens, tokenFromSip, HEADER: TOKEN_HEADER } = require('./token');
@@ -206,21 +208,58 @@ function createOwner(d, { log: rawLog = () => {}, tokenSecretFor = d.ownerTokenS
     return { send, counts: sent };
   }
 
+
+  // BDO-specific capture, disabled independently of the read/write bridge. Reuses
+  // the live call's existing owner-number + verified PIN gate. Stores locally only.
+  const feedbackStore = d.dataDir ? new FeedbackStore({file:path.join(d.dataDir,'owner-feedback.jsonl')}) : null;
+  const feedbackOn = t => !!feedbackStore && d.env?.BDO_OWNER_FEEDBACK_CAPTURE_ENABLED === '1' &&
+    t?.id === 'bestdealon' && t?.brand?.site === 'bestdealon.app';
+  const FEEDBACK = {type:'function',name:'owner_leave_feedback',
+    description:'Only after the owner PIN was verified, ask "'+FEEDBACK_QUESTION+'" Read the feedback back and wait for the owner to confirm. Save only then. Saved feedback stays unreviewed and never sends anything.',
+    parameters:{type:'object',additionalProperties:false,properties:{
+      feedback:{type:'string'},asked_feedback:{type:'boolean'},confirmed_readback:{type:'boolean'},
+    },required:['feedback','asked_feedback','confirmed_readback']}};
+  const feedbackGuide=' Ask "'+FEEDBACK_QUESTION+'" after the PIN, read the feedback back, then wait for confirmation before storing. Say it was saved only when the tool reports saved.';
+  function feedbackRecorder(t, caller, channel) {
+    const seen=new Set();
+    return (args,ctx) => {
+      const fail=error=>({ok:false,saved:false,error});
+      if (!feedbackOn(t) || !C.enabled(t) || !C.isOwner(t,caller) || ctx?.caller!==caller || ctx?.channel!=='voice' ||
+          typeof ctx.callId!=='string' || !/^[A-Za-z0-9_.:-]{1,80}$/.test(ctx.callId)) return fail('unknown_tool');
+      if (!args || typeof args!=='object' || Object.keys(args).length!==3 || typeof args.feedback!=='string' ||
+          args.feedback.length>8000 || args.asked_feedback!==true || args.confirmed_readback!==true) return fail('confirm_readback');
+      const content=redactFeedback(args.feedback);
+      if (!content || looksLikeCard(content)) return fail('blocked_content');
+      if (seen.has(content)) return fail('duplicate');
+      if (seen.size>=3) return fail('feedback_limit_reached');
+      const rec={id:'fb_'+randomBytes(9).toString('base64url'),at:now().toISOString(),tenant:t.id,call_id:ctx.callId,
+        content,status:'unreviewed',approval:false,provenance:'owner_verified_call',kb_applied:false,email_sent:false};
+      try { feedbackStore.append(rec); } catch {
+        audit(t,'owner_feedback_unconfirmed',{channel});
+        return fail('storage_unconfirmed');
+      }
+      seen.add(content);
+      audit(t,'owner_feedback_stored',{channel,id:rec.id});
+      return {ok:true,saved:true,id:rec.id,status:'unreviewed',approval:false,kb_applied:false,email_sent:false};
+    };
+  }
   const OWNER_DEF = { type: 'function', name: 'owner_briefing', description: 'Owner-only daily briefing. Use ONLY when this caller asks what happened today (or for today\'s summary or briefing). First ask: "Please say your PIN." Then call this tool with the PIN exactly as they said it. Never repeat the PIN aloud. If it returns ok, read the "briefing" text aloud as written; for follow-ups about questions the assistant could not answer, use its "unanswered" list (question, channel, time, outcome) and never read full phone numbers or emails. If it fails, say only that you could not verify that, and continue as a normal call; never share call, text, email or customer information otherwise.', parameters: { type: 'object', properties: { pin: { type: 'string', description: 'the PIN digits as spoken' } }, required: ['pin'] } };
   const EXPLICIT_TRANSFER = 'Transfer the call to a person, at any hour. Use ONLY when the caller explicitly asks to speak with a person, a human, a manager, or staff. Never offer or start a transfer on your own initiative.';
   function wrapTools(t, caller, tools) {
     if (!C.enabled(t)) return tools;
     const s = C.settings(t); const owner = s.on_demand && C.isOwner(t, caller);
     const w = Object.create(tools); let pinFails = 0; let verified = false; const sender = owner ? ownerSender(t, caller, 'inbound') : null;
-    w.definitions = () => { const defs = tools.definitions().map((x) => (x.name === 'transfer_to_human' ? { ...x, description: EXPLICIT_TRANSFER } : x)); return owner ? defs.concat([OWNER_DEF], verified ? [SEND_EMAIL_DEF, SEND_TEXT_DEF] : []) : defs; };
+    const feedback = feedbackOn(t) && owner ? feedbackRecorder(t,caller,'inbound') : null;
+    w.definitions = () => { const defs = tools.definitions().map((x) => (x.name === 'transfer_to_human' ? { ...x, description: EXPLICIT_TRANSFER } : x)); return owner ? defs.concat([OWNER_DEF], verified ? [SEND_EMAIL_DEF, SEND_TEXT_DEF, ...(feedback?[FEEDBACK]:[])] : []) : defs; };
     w.ctxCall = (ctx) => ({ run: (name, args) => w.run(name, args || {}, ctx) });
     w.run = async (name, args, ctx) => {
+      if (name==='owner_leave_feedback') return verified && feedback ? feedback(args,ctx) : {ok:false,error:'unknown_tool'};
       if (name === 'owner_send_email' || name === 'owner_send_text') {
         if (!owner || !verified || ctx.channel !== 'voice' || ctx.caller !== caller) return { ok: false, error: 'unknown_tool' };
         return sender.send(name, args);
       }
       if (name === 'owner_briefing') {
-        if (verified && owner && ctx.channel === 'voice' && ctx.caller === caller) { const st = collectToday(t); return { ok: true, briefing: S.render(st, { name: C.ownerName(t, ctx.caller) }), unanswered: st.unanswered || [], guidance: UNANSWERED_GUIDE + ' ' + SEND_GUIDE }; }
+        if (verified && owner && ctx.channel === 'voice' && ctx.caller === caller) { const st = collectToday(t); return { ok: true, briefing: S.render(st, { name: C.ownerName(t, ctx.caller) }), unanswered: st.unanswered || [], guidance: UNANSWERED_GUIDE + ' ' + SEND_GUIDE + (feedback?feedbackGuide:'') }; }
         if (!owner || ctx.channel !== 'voice' || !C.isOwner(t, ctx.caller)) return { ok: false, error: 'unknown_tool' };
         if (pinFails >= 2) return { ok: false, error: 'too_many_attempts', say: 'I could not verify that. I can help with anything else.' };
         const v = pins.verify(t.id, String((args && args.pin) || '').slice(0, 40), dayOf(t));
@@ -228,7 +267,7 @@ function createOwner(d, { log: rawLog = () => {}, tokenSecretFor = d.ownerTokenS
         if (!v.ok) { pinFails += 1; if (v.reason === 'locked') alert(t, 'system_errors').catch(() => {}); return { ok: false, error: 'not_verified', say: 'I could not verify that. I can help with anything else.' }; }
         audit(t, 'briefing_read', { channel: 'inbound', from: fp(ctx.caller) }); verified = ctx.caller === caller;
         const st = collectToday(t);
-        return { ok: true, briefing: S.render(st, { name: C.ownerName(t, ctx.caller) }), unanswered: st.unanswered || [], guidance: UNANSWERED_GUIDE + ' ' + SEND_GUIDE, tools_now_available: ['owner_send_email', 'owner_send_text'] };
+        return { ok: true, briefing: S.render(st, { name: C.ownerName(t, ctx.caller) }), unanswered: st.unanswered || [], guidance: UNANSWERED_GUIDE + ' ' + SEND_GUIDE + (feedback?feedbackGuide:''), tools_now_available: ['owner_send_email', 'owner_send_text', ...(feedback?['owner_leave_feedback']:[])] };
       }
       if (name === 'transfer_to_human' && s.transfer_bridge_uri) { const alt = Object.create(tools); alt.tenant = { ...tools.tenant, transfer_target: s.transfer_bridge_uri }; const r = await tools.run.call(alt, name, args, ctx); return afterTransfer(t, ctx, r); }
       const r = await tools.run(name, args, ctx);
@@ -337,9 +376,11 @@ function createOwner(d, { log: rawLog = () => {}, tokenSecretFor = d.ownerTokenS
     let verified = false; let fails = 0; let justVerified = false;
     const endDef = baseTools.definitions().filter((x) => x.name === 'end_call');
     const sender = ownerSender(t, claim.to, 'outbound_grok');
-    const tools = { tenant: baseTools.tenant, definitions: () => [BRIEF_DEF, ...endDef, ...(verified ? [SEND_EMAIL_DEF, SEND_TEXT_DEF] : [])] };
+    const feedback = feedbackOn(t) && claim.ok === true ? feedbackRecorder(t,claim.to,'outbound_grok') : null;
+    const tools = { tenant: baseTools.tenant, definitions: () => [BRIEF_DEF, ...endDef, ...(verified ? [SEND_EMAIL_DEF, SEND_TEXT_DEF, ...(feedback?[FEEDBACK]:[])] : [])] };
     tools.ctxCall = (ctx) => ({ run: (n, a) => tools.run(n, a || {}, ctx) });
     tools.run = async (n, args, ctx) => {
+      if (n==='owner_leave_feedback') return verified && feedback ? feedback(args,ctx) : {ok:false,error:'unknown_tool'};
       if (n === 'end_call') return baseTools.run(n, args, ctx);
       if (n === 'owner_send_email' || n === 'owner_send_text') return verified ? sender.send(n, args) : { ok: false, error: 'unknown_tool' };
       if (n !== 'owner_briefing') return { ok: false, error: 'unknown_tool' };
@@ -352,8 +393,8 @@ function createOwner(d, { log: rawLog = () => {}, tokenSecretFor = d.ownerTokenS
       }
       const st = collectToday(t);
       const intro = claim.kind === 'alert' ? `Urgent alert: the assistant flagged ${A.LABEL[claim.alert] || 'an urgent event'}. Details are in the admin dashboard. ` : '';
-      const unlock = justVerified ? { tools_now_available: ['owner_send_email', 'owner_send_text'] } : {}; justVerified = false;
-      return { ok: true, briefing: intro + S.render(st, { name }), unanswered: st.unanswered || [], details: st, guidance: UNANSWERED_GUIDE + ' ' + SEND_GUIDE, ...unlock };
+      const unlock = justVerified ? { tools_now_available: ['owner_send_email', 'owner_send_text', ...(feedback?['owner_leave_feedback']:[])] } : {}; justVerified = false;
+      return { ok: true, briefing: intro + S.render(st, { name }), unanswered: st.unanswered || [], details: st, guidance: UNANSWERED_GUIDE + ' ' + SEND_GUIDE + (feedback?feedbackGuide:''), ...unlock };
     };
     const instructions = [
       `You are the ${t.name} phone assistant, calling an owner of the business (${name}) with ${what}. You are an AI assistant.`,

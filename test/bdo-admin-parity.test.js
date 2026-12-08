@@ -12,12 +12,16 @@ const { EdgeStore }=require('../vendor/sitemail/src/edgetest/store');
 const stamp='2026-12-08T00:00:00.000Z', key='Parity_fixture_test_key_only_do_not_reuse_012345678';
 const hostile=' \u200b=HYPERLINK("https://fixture.invalid")';
 const tenant='bestdealon';
+const writeKey='face'.repeat(16);
 const prefix='/internal/bdo-parity/v1/';
 function line(file, entries) { fs.writeFileSync(file,entries.map(x=>JSON.stringify(x)).join('\n')+'\n'); }
-async function setup(t,{enabled=true,records=true}={}) {
+async function setup(t,{enabled=true,records=true,local=false,edgeModel}={}) {
   const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),'bdo-owner-parity-'));
-  const app=createApp(buildDeps({mode:'demo',dataDir,tenantsDir:path.resolve(__dirname,'../deploy/bestdealon/tenants'),log:()=>{},
-    env:{BDO_OPS_READ_ENABLED:enabled?'1':'0',BDO_OPS_READ_KEY:key}}));
+  const deps=buildDeps({mode:'demo',dataDir,tenantsDir:path.resolve(__dirname,'../deploy/bestdealon/tenants'),log:()=>{},
+    env:{BDO_OPS_READ_ENABLED:enabled?'1':'0',BDO_OPS_READ_KEY:key, ...(local?{BDO_PARITY_LOCAL_WRITES_ENABLED:'1',BDO_PARITY_WRITE_KEY:writeKey}:{}),
+      ...(edgeModel?{BDO_PARITY_EDGE_REPLAY_ENABLED:'1'}:{})}});
+  deps.bdoEdgeModel=edgeModel;
+  const app=createApp(deps);
   const files=['newsletter.jsonl','call-records.jsonl','sent-messages.jsonl','kb-gaps.jsonl','edge-testing/bestdealon.app.json'];
   if(records) {
     line(path.join(dataDir,files[0]),[
@@ -39,6 +43,8 @@ async function setup(t,{enabled=true,records=true}={}) {
     edge.upsertTest({id:'fixture.1',site:'bestdealon.app',subject:'One saved test',question:'Can I find an article?',expected:'Find a published article.'});
     edge.upsertTest({id:'fixture.2',site:'bestdealon.app',from:'real-person@invalid-example.com',subject:'Invalid case',question:'Not usable'});
     edge.upsertTest({id:'other.1',site:'rfsafe.app',subject:'FOREIGN_CSV',question:'Invisible'});
+    edge.putRun({id:'fixture-baseline',site:'bestdealon.app',product_version:'1.0.0',run_number:1,status:'done'});
+    edge.setResult('fixture-baseline','fixture.1',{reply:'Earlier test reply',disposition:'held'});
     edge.putRun({id:'foreign-run',site:'rfsafe.app',product_version:'1.0.0',run_number:1,status:'done'});
     edge.setResult('foreign-run','fixture.1',{reply:'FOREIGN_CSV'});
     edge.save();
@@ -46,14 +52,14 @@ async function setup(t,{enabled=true,records=true}={}) {
   const server=http.createServer(app.handler);
   await new Promise(r=>server.listen(0,'127.0.0.1',r));
   t.after(()=>new Promise(r=>{server.close(()=>{fs.rmSync(dataDir,{recursive:true,force:true});r();});}));
-  const get=(name,{auth=key,method='GET',headers={}}={})=>new Promise((resolve,reject)=>{
+  const get=(name,{auth=key,method='GET',headers={},body}={})=>new Promise((resolve,reject)=>{
     const q=http.request({host:'127.0.0.1',port:server.address().port,path:prefix+name,method,headers:{
-      ...(auth?{authorization:'Bearer '+auth}:{}),...headers
+      ...(auth?{authorization:'Bearer '+auth}:{}),...(body?{'content-type':'application/json'}:{}),...headers
     }},res=>{let body='';res.setEncoding('utf8');res.on('data',c=>body+=c);res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,body}));});
-    q.on('error',reject);q.end();
+    q.on('error',reject);q.end(body?JSON.stringify(body):undefined);
   });
   const read=()=>files.map(f=>path.join(dataDir,f)).filter(f=>fs.existsSync(f)).map(f=>fs.readFileSync(f,'utf8'));
-  return {get,read};
+  return {get,read,dataDir};
 }
 test('checks owner bearer/default-off and rejects browser or mutation',async t=>{
   const off=await setup(t,{enabled:false,records:false});
@@ -101,13 +107,15 @@ test('five CSVs are tenant-scoped read-only, attachment-only, escaped and formul
 test('Edge Testing uses native Fixture preflight and does not consume other sites runs, send or write',async t=>{
   const {get,read}=await setup(t); const before=read();
   const edge=JSON.parse((await get('edge-testing')).body);
-  assert.equal(edge.total,2); assert.equal(edge.saved_runs,0);
-  assert.equal(edge.items.find(x=>x.id==='fixture.1').status,'saved');
+  assert.equal(edge.total,2); assert.equal(edge.saved_runs,1);
+  assert.equal(edge.items.find(x=>x.id==='fixture.1').status,'has_saved_result');
   assert.equal(edge.items.find(x=>x.id==='fixture.2').status,'invalid_fixture');
   assert.equal(edge.capabilities.fixture_check,true);
   assert.equal(edge.capabilities.model_grade,false);
   assert.equal((await get('edge-testing/check/other.1')).status,404);
-  assert.equal(JSON.parse((await get('edge-testing/check/fixture.1')).body).valid,true);
+  const checked=JSON.parse((await get('edge-testing/check/fixture.1')).body);
+  assert.equal(checked.valid,true);
+  assert.deepEqual(checked.baselines.map(r=>r.id),['fixture-baseline']);
   assert.ok(JSON.parse((await get('edge-testing/check/fixture.2')).body).reasons.includes('sender_is_not_a_test_address'));
   assert.deepEqual(read(),before);
 });
@@ -117,4 +125,73 @@ test('new native stores remain genuinely empty on read', async t=>{
   assert.equal(JSON.parse((await get('newsletter')).body).total,0);
   assert.equal((await get('export/calls')).body.split('\r\n').length,2);
   assert.deepEqual(read(),[]);
+});
+
+test('separate owner capability opts an existing subscriber out without enrollment or cross-tenant changes',async t=>{
+  const {get,read,dataDir}=await setup(t,{local:true}); const post=(p,b,auth=writeKey)=>get(p,{body:b,auth,method:'POST'});
+  const sub=JSON.parse((await get('subscribers')).body);
+  assert.equal(sub.capabilities.opt_out,true);
+  const id=sub.items[0].id;
+  assert.match(id,/^[a-f0-9]{64}$/);
+  assert.equal((await post('subscribers/opt-out',{id,channel:'email',confirm:'OPT_OUT'},key)).status,401);
+  assert.equal((await post('subscribers/opt-out',{id,channel:'email',confirm:'OPT_OUT',enroll:true})).status,400);
+  assert.equal((await post('subscribers/opt-out',{id:'b'.repeat(64),channel:'email',confirm:'OPT_OUT'})).status,404);
+  const before=read();
+  assert.equal((await post('subscribers/opt-out',{id,channel:'email',confirm:'OPT_OUT'})).status,200);
+  assert.equal((await post('subscribers/opt-out',{id,channel:'email',confirm:'OPT_OUT'})).status,404);
+  const after=read(); assert.notEqual(before[0],after[0]); assert.deepEqual(before.slice(1),after.slice(1));
+  const latest=JSON.parse((await get('subscribers')).body).items[0];
+  assert.equal(latest.email_optin,'unsubscribed');
+  assert.equal(latest.sms_optin,'subscribed');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir,'subscriber-audit.jsonl'),'utf8')).action,'unsubscribe_email');
+});
+test('newsletter creates, edits by revision, and archives private local drafts without touching consent or transport',async t=>{
+  const {get,read}=await setup(t,{local:true}); const before=read();
+  const post=(p,b)=>get(p,{body:b,auth:writeKey,method:'POST'});
+  assert.equal(JSON.parse((await get('newsletter/drafts')).body).total,0);
+  const created=JSON.parse((await post('newsletter/drafts',{title:'Owner fixture',body:'Draft body',confirm:'SAVE_DRAFT'})).body).draft;
+  assert.equal(created.revision,1);
+  const p='newsletter/drafts/'+created.id;
+  const edited=JSON.parse((await post(p,{title:'New title',body:'Editing only',revision:1,confirm:'SAVE_DRAFT'})).body).draft;
+  assert.equal(edited.revision,2);
+  assert.equal((await post(p+'/archive',{revision:1,confirm:'ARCHIVE_DRAFT'})).status,409);
+  assert.equal((await post(p+'/archive',{revision:2,confirm:'ARCHIVE_DRAFT'})).status,200);
+  assert.equal(JSON.parse((await get('newsletter/drafts')).body).items[0].status,'archived');
+  assert.equal((await post(p+'/send',{confirm:'SEND'})).status,404);
+  assert.deepEqual(read(),before);
+});
+test('native Edge replays one case and baseline grade through an injected no-network transport only',async t=>{
+  const {normalize,safetyRules}=require('../vendor/sitemail/src/botpkg');
+  const defs=Object.fromEntries(['sorter','replier','checker'].map(kind=>[kind,{custom:normalize({
+    id:kind,kind,name:kind,title:kind,description:'Fixture only BDO instructions',version:'1.0.0',prompt:'BDO-FIXTURE-'+kind,
+    skills:[{name:'fixture-skill',title:'Fixture skill',description:'One private QA fixture',body:'Evaluate the test only.'}],rules:safetyRules(),tools:['kb'],limits:{model:'grok-4.7',max_tokens:800},
+    schedule:{every_minutes:30,wake_on_mail:true},
+  })}]));
+  const seen=[];
+  const model={tenant,model:'grok-4.7',definitions:id=>{assert.equal(id,tenant);return defs;},fetch:async(url,options)=>{
+    assert.equal(new URL(url).hostname,'api.x.ai');
+    assert.equal(options.redirect,'error');
+    assert.equal(options.headers.authorization,undefined);
+    if(!options.body) { seen.push('models'); return Response.json({models:[]}); }
+    const sys=JSON.parse(options.body).messages[0].content;
+    const which=['sorter','replier','checker'].find(kind=>sys.includes('BDO-FIXTURE-'+kind)) || 'grade';
+    seen.push(which);
+    const answers={sorter:{folder:'inbox'},replier:{needs_reply:true,body:'Here is the answer supplied by the fixture.',kb_gaps:[]},
+      checker:{verdict:'fail',answers_main_question:false,notes:'Keep this one held.',unanswered:['the question']},
+      grade:{grade:'same',reason:'Both held.'}};
+    return Response.json({choices:[{message:{content:JSON.stringify(answers[which])}}],usage:{prompt_tokens:20,completion_tokens:10}});
+  }};
+  const {get,read}=await setup(t,{local:true,edgeModel:model});
+  const before=read();
+  const post=b=>get('edge-testing/replay',{body:b,auth:writeKey,method:'POST'});
+  assert.equal((await post({id:'fixture.1',baseline_run:'foreign-run',confirm:'DRY_RUN'})).status,404);
+  assert.equal(seen.length,0);
+  const x=await post({id:'fixture.1',baseline_run:'fixture-baseline',confirm:'DRY_RUN'});
+  assert.equal(x.status,200,x.body);
+  const r=JSON.parse(x.body);
+  assert.equal(r.delivery,'none');
+  assert.equal(r.result.would_send_count,0);
+  assert.equal(r.grade.verdict,'same');
+  assert.ok(['sorter','replier','checker','grade'].every(step=>seen.includes(step)),JSON.stringify({seen,r}));
+  assert.deepEqual(read(),before);
 });

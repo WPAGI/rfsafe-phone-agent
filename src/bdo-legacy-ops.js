@@ -57,8 +57,12 @@ function outboundRows(d, t, now) {
 
 function feedbackRows(d,t) {
   if (!d.dataDir) throw Error('source_unavailable');
+  const reviewed = new Set(S.readJsonl(path.join(d.dataDir,'owner-feedback-reviews.jsonl'))
+    .filter(r=>r?.tenant===t.id && r.action==='seen').map(r=>r.id));
   return sorted(S.readJsonl(path.join(d.dataDir,'owner-feedback.jsonl')).filter(r => r?.tenant===t.id && typeof r.content==='string')).slice(0,50)
-    .map(r => ({at:stamp(r.at),provenance:slug(r.provenance)||'unknown',status:'unreviewed',approval:false,content:clean(r.content.replace(/\b\d{4,8}\b/g,'[redacted]'),1400)}));
+    .map(r => ({at:stamp(r.at),provenance:slug(r.provenance)||'unknown',status:'unreviewed',approval:false,
+      ...(/^fb_[a-zA-Z0-9_-]{8,75}$/.test(r.id||'')?{id:r.id,reviewed:reviewed.has(r.id)}:{}),
+      content:clean(r.content.replace(/\b\d{4,8}\b/g,'[redacted]'),1400)}));
 }
 
 function usageRows(d,t,now) {

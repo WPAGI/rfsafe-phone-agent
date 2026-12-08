@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { newsletterRows } = require('./admin');
+const { makeBdoLocal } = require('./bdo-admin-local');
 const { readJsonl, scrub } = require('./owner/summary');
 
 const DOMAIN = 'bestdealon.app';
@@ -37,6 +38,7 @@ const csv = (cols, rows) => [cols.join(','), ...rows.map(row=>cols.map(k=>cell(r
 const select = (row, cols) => Object.fromEntries(cols.map(k=>[k,clip(row[k],2000)]));
 
 function createBdoParity(d = {}) {
+  const local=makeBdoLocal(d);
   const key = d.env?.BDO_OPS_READ_KEY;
   const enabled = d.env?.BDO_OPS_READ_ENABLED === '1' && /^[a-zA-Z0-9_-]{43,128}$/.test(key || '');
   const expected = hash('Bearer '+key);
@@ -96,20 +98,22 @@ function createBdoParity(d = {}) {
   }
   async function route(req,res,u) {
     const kind=u.pathname.startsWith(PREFIX)?u.pathname.slice(PREFIX.length):'';
-    if (!enabled || req.method!=='GET' || u.search || req.headers.origin!==undefined ||
+    if (!enabled || !['GET','POST'].includes(req.method) || u.search || req.headers.origin!==undefined ||
         req.headers['sec-fetch-mode']!==undefined || req.headers['sec-fetch-site']!==undefined) return json(res,404,{error:'not_found'});
-    const auth=req.headers.authorization;
-    if (typeof auth!=='string' || auth.length>160 || !crypto.timingSafeEqual(expected,hash(auth))) return json(res,401,{error:'unauthorized'});
     const tenant=d.tenants?.get?.(TENANT);
     if (tenant?.id!==TENANT || tenant.brand?.site!==DOMAIN) return json(res,404,{error:'not_found'});
     try {
+      if(req.method==='POST') return json(res,200,await local.route(req,kind,cases,tenant));
+      const auth=req.headers.authorization;
+      if (typeof auth!=='string' || auth.length>160 || !crypto.timingSafeEqual(expected,hash(auth))) return json(res,401,{error:'unauthorized'});
+      if(kind==='newsletter/drafts' && local.enabled) return json(res,200,shape(kind,local.drafts(),{}, {...CAP,save_draft:true}));
       if (kind==='subscribers' || kind==='newsletter') {
         if (!d.newsletterFile) return json(res,503,{error:'source_unavailable'});
         const rows=list(true);
-        if (kind==='newsletter') return json(res,200,shape(kind,events(),{counts:consentCounts(rows)}));
+        if (kind==='newsletter') return json(res,200,shape(kind,events(),{counts:consentCounts(rows)},{...CAP,save_draft:local.enabled}));
         const projected=rows.map(r=>({name:clip(r.name,100),email:clip(r.email,254),phone:clip(r.phone,24),
-          email_optin:membership(r.email_optin),sms_optin:membership(r.sms_optin)}));
-        return json(res,200,shape(kind,projected,{counts:consentCounts(rows)}));
+          email_optin:membership(r.email_optin),sms_optin:membership(r.sms_optin),id:local.subscriberId(r)}));
+        return json(res,200,shape(kind,projected,{counts:consentCounts(rows)},{...CAP,opt_out:local.enabled}));
       }
       if (kind==='edge-testing' || /^edge-testing\/check\/[a-zA-Z0-9._:-]{1,160}$/.test(kind)) {
         if (!edgePath) return json(res,503,{error:'source_unavailable'});
@@ -118,8 +122,11 @@ function createBdoParity(d = {}) {
           const test=store.test(kind.slice('edge-testing/check/'.length));
           if (!test || test.site!==DOMAIN || test.archived) return json(res,404,{error:'not_found'});
           const result=normalize(test);
+          const baselines=store.runs(DOMAIN).filter(r=>store.result(r.id,test.id) && /^[A-Za-z0-9._:-]{1,160}$/.test(r.id||'')).slice(-20).reverse()
+            .map(r=>({id:r.id,product_version:clip(r.product_version,40),run_number:Number.isSafeInteger(r.run_number)?r.run_number:null}));
           return json(res,200,{site:DOMAIN,view:'edge-fixture-check',id:test.id,valid:result.ok,
-            reasons:result.reasons||[],redactions:result.redactions||{},capabilities:EDGE});
+            reasons:result.reasons||[],redactions:result.redactions||{},baselines,
+            capabilities:{...EDGE,draft_run:local.actions(),model_grade:local.actions()}});
         }
         const runs=store.runs(DOMAIN);
         const items=store.tests(DOMAIN).map(t=>{
@@ -127,7 +134,7 @@ function createBdoParity(d = {}) {
           const status=!checked.ok?'invalid_fixture':(runs.some(r=>store.result(r.id,t.id))?'has_saved_result':'saved');
           return {id:t.id,title:checked.ok?checked.test.subject:'Invalid saved fixture',created_at:clip(t.created,45),status};
         });
-        return json(res,200,shape(kind,items,{saved_runs:runs.length},EDGE));
+        return json(res,200,shape(kind,items,{saved_runs:runs.length},{...EDGE,draft_run:local.actions(),model_grade:local.actions()}));
       }
       if (kind.startsWith('export/')) {
         const name=kind.slice('export/'.length);
@@ -138,7 +145,7 @@ function createBdoParity(d = {}) {
         return res.end(csv(FILES[name],rows));
       }
       return json(res,404,{error:'not_found'});
-    } catch { if (!res.headersSent) return json(res,503,{error:'source_unavailable'}); }
+    } catch(e) { if (!res.headersSent) return json(res,e.status||503,{error:e.status?e.code:'source_unavailable'}); }
   }
   return {route};
 }
