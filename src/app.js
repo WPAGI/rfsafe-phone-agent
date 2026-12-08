@@ -17,6 +17,7 @@ const adm = require('./admin');
 const { createOwner } = require('./owner');
 const { createOwnerApi } = require('./ownerapi'); // Best Deal On Bot extension: per-business read API // owner briefing module: inert unless tenant.owner_briefing.enabled
 const { ADMIN_PATH: BDO_VOICE_ADMIN_PATH, createBdoVoiceAdmin, createProviderKeyCheck } = require('./bdo-voice-admin');
+const { createOps: createBdoOps, P: BDO_OPS_PREFIX } = require('./bdo-ops-read');
 const { createManagedVoice } = require('./bdo-managed-voice');
 const { APPROVAL_PATH: BDO_VOICE_TEST_APPROVAL_PATH, createBdoOwnerTestRoute } = require('./bdo-owner-test-route');
 
@@ -617,9 +618,11 @@ function createApp(d) {
     sendEmail: (m) => d.emailFor(null).send(m),
     fetchImpl: d.mailFetch || (d.mode !== 'live' && mailEnv.MAIL_MOCK === '1' ? require('./mail/mock').mockFetch() : globalThis.fetch),
   });
+  const bdoOps = createBdoOps(d);
   const handler = async (req, res) => {
     const u = new URL(req.url, 'http://x');
     try {
+      if (u.pathname.startsWith(BDO_OPS_PREFIX)) return await bdoOps.route(req, res, u);
       if (u.pathname === BDO_VOICE_TEST_APPROVAL_PATH) {
         return bdoPilot?.ownerTest ? await bdoPilot.ownerTest.route(req,res) : json(res,404,{error:'not_found'});
       }
