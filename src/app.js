@@ -526,9 +526,12 @@ function createApp(d) {
     sendEmail: (m) => d.emailFor(null).send(m),
     fetchImpl: d.mailFetch || (d.mode !== 'live' && mailEnv.MAIL_MOCK === '1' ? require('./mail/mock').mockFetch() : globalThis.fetch),
   });
+  const bdoOps = require('./bdo-ops-read');
+  const ops = bdoOps.createOps(d);
   const handler = async (req, res) => {
     const u = new URL(req.url, 'http://x');
     try {
+      if (u.pathname.startsWith(bdoOps.P)) return await ops.route(req, res, u);
       if (req.method === 'GET' && u.pathname === '/') return html(res, 200, renderLanding());
       if (req.method === 'GET' && (u.pathname === '/privacy' || u.pathname === '/privacy-policy')) return html(res, 200, require('./legal').renderPrivacy(legalTenant()));
       if (req.method === 'GET' && (u.pathname === '/terms' || u.pathname === '/terms-of-service')) return html(res, 200, require('./legal').renderTerms(legalTenant()));
