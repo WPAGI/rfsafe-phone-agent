@@ -66,7 +66,7 @@ function createApp(d) {
   }) : null;
   if (d.mode === 'live' && bdoVoiceEnv.BDO_VOICE_ADMIN_ENABLED === '1') {
     bdoVoiceAdmin = createBdoVoiceAdmin({ enabled:true, tenant:bdoVoiceTenant, dataDir:d.dataDir,
-      authToken:bdoVoiceEnv.BDO_VOICE_ADMIN_TOKEN, encryptionSecret:bdoVoiceEnv.BDO_VOICE_ADMIN_ENCRYPTION_KEY,
+      authToken:bdoVoiceEnv.BDO_VOICE_SITE_LINK_TOKEN ?? bdoVoiceEnv.BDO_VOICE_ADMIN_TOKEN, encryptionSecret:bdoVoiceEnv.BDO_VOICE_ADMIN_ENCRYPTION_KEY,
       validateKey:d.bdoVoiceKeyCheck || createProviderKeyCheck({ projectId:bdoVoiceEnv.BDO_OPENAI_PROJECT_ID }),
       readyFor:provider => managedBdoVoice?.readyFor(provider) === true, clock:d.clock });
   }
@@ -193,7 +193,7 @@ function createApp(d) {
     const ownerTest = managedBdoRouting && bdoVoiceAdmin && managedBdoVoice?.verifyOpenAi
       ? createBdoOwnerTestRoute({ enabled: bdoVoiceEnv.BDO_VOICE_OWNER_SEND_TEST_ENABLED === '1',
         ownerCaller:bdoVoiceEnv.BDO_OWNER_TEST_CALLER, emailRecipient:bdoVoiceEnv.BDO_OWNER_TEST_EMAIL,
-        authToken:bdoVoiceEnv.BDO_VOICE_ADMIN_TOKEN, clock:d.clock }) : null;
+        authToken:bdoVoiceEnv.BDO_VOICE_SITE_LINK_TOKEN ?? bdoVoiceEnv.BDO_VOICE_ADMIN_TOKEN, clock:d.clock }) : null;
     const incoming = createOpenAiInbound({
       enabled: managedBdoRouting ? !!managedBdoVoice?.verifyOpenAi : setup.openAiReady,
       apiKey: managedBdoRouting ? undefined : setup.key, keyFromAuthorization:managedBdoRouting,
