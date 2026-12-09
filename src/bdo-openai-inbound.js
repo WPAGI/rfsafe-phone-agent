@@ -263,6 +263,8 @@ function createOpenAiInbound({ enabled = false, apiKey, keyFromAuthorization = f
               try { output = (await call.tools.ctxCall(ctx).run(tool.name, args)) ?? { ok: false, error: 'empty_tool_result' }; }
               catch { output = { ok: false, error: 'tool_failed' }; }
             }
+            try { if (known.has(tool.name) && !ctx.closed) call.onTool?.(tool.name,args,output); }
+            catch { report('tool_observer_failed'); }
             const detail = call.toolDetail?.(tool.name, args ?? {}, output) ?? { tool: tool.name, ok: output.ok !== false };
             ctx.events.push(detail);
             const serialized = JSON.stringify(output);

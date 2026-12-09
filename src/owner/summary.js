@@ -3,6 +3,7 @@
 // call-records.jsonl, sent-messages.jsonl, owner-outbox.jsonl (messages + voicemails), kb-gaps.jsonl, owner-events.jsonl.
 const fs = require('fs');
 const { localParts } = require('./config');
+const { safeVoiceFollowup } = require('../bdo-voice-followups');
 
 function readJsonl(file) { if (!file) return []; let l = []; try { l = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean); } catch { return []; } const out = []; for (const x of l) { try { out.push(JSON.parse(x)); } catch { /* skip */ } } return out; }
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + 's'}`;
@@ -73,9 +74,10 @@ function collect({ tenant, files, now, tz, strictTenant = false }) {
   const failedSends = msgs.filter((r) => r.status && r.status !== 'sent').length;
   const errors = events.filter((e) => e.kind === 'error').length;
   const alerts = events.filter((e) => e.kind === 'alert');
-  const followUps = messages.length + voicemails.length + alerts.filter((a) => !a.called).length + events.filter((e) => e.kind === 'transfer_missed').length;
+  const voiceFollowups = events.map(safeVoiceFollowup).filter(Boolean);
+  const followUps = voiceFollowups.length + messages.length + voicemails.length + alerts.filter((a) => !a.called).length + events.filter((e) => e.kind === 'transfer_missed').length;
   const unans = unanswered({ gaps, calls, msgs, outbox, tz });
-  return { day, calls: calls.length, inboundTexts: inboundTexts.length, textsSent: texts.length - 0, emailsSent: emails.length, topics, orderLookups, messages: messages.length, voicemails: voicemails.length, failedSends, errors, alerts: alerts.length, followUps, gaps: unans.length, unanswered: unans };
+  return { day, voiceFollowups, calls: calls.length, inboundTexts: inboundTexts.length, textsSent: texts.length - 0, emailsSent: emails.length, topics, orderLookups, messages: messages.length, voicemails: voicemails.length, failedSends, errors, alerts: alerts.length, followUps, gaps: unans.length, unanswered: unans };
 }
 
 // Spoken/text summary. No caller numbers, names, emails or message bodies: counts, topics and scrubbed unanswered questions.
@@ -97,6 +99,7 @@ function render(s, opts = {}) {
   if (s.messages || s.voicemails) parts.push(`${plural(s.messages, 'message')} taken and ${plural(s.voicemails, 'voicemail')}.`);
   if (s.alerts) parts.push(`${plural(s.alerts, 'urgent alert')} today.`);
   parts.push(s.followUps ? `${plural(s.followUps, 'item')} need follow-up; details are in the admin dashboard.` : 'Nothing needs follow-up.');
+  if (s.voiceFollowups?.length) parts.push('OpenAI call follow-ups: ' + [...new Set(s.voiceFollowups.map(x=>x.subject.toLowerCase()))].join('; ') + '.');
   if (s.errors || s.failedSends) parts.push(`System: ${plural(s.errors, 'error')} and ${plural(s.failedSends, 'failed send')}.`);
   else parts.push('No system errors.');
   if (s.gaps) parts.push(unansweredLine(s.unanswered || [], s.gaps, opts.maxSpoken));

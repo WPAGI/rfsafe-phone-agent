@@ -93,14 +93,14 @@ function setup(t,{ownerFlag=true,smsReply={sid:matchSid,status:'queued'},emailRe
     return request(AP,{body:JSON.stringify({callId:status.body.callId,channels}),headers:{authorization:'Bearer '+TOKEN,'content-type':'application/json'}});
   }
   let seq=0;
-  async function tool(channel,args={}) {
+  async function tool(channel,args={},name='send_owner_test_'+channel,status='completed') {
     const call_id='tool_'+ ++seq,response_id='response_'+seq;
-    ws.emit({type:'response.function_call_arguments.done',call_id,response_id,name:'send_owner_test_'+channel,arguments:JSON.stringify(args)});
-    ws.emit({type:'response.done',response:{id:response_id,status:'completed'}});
+    ws.emit({type:'response.function_call_arguments.done',call_id,response_id,name,arguments:JSON.stringify(args)});
+    ws.emit({type:'response.done',response:{id:response_id,status}});
     await new Promise(r=>setImmediate(r));
     return JSON.parse(ws.output.find(x=>x.item?.call_id===call_id)?.item.output??'null');
   }
-  return {d,request,open,allow,tool,requests,accepts,diagnostics,ws,status:()=>request(AP,{headers:{authorization:'Bearer '+TOKEN}})};
+  return {d,api,request,open,allow,tool,requests,accepts,diagnostics,ws,status:()=>request(AP,{headers:{authorization:'Bearer '+TOKEN}})};
 }
 test('real app environment pilot uses native Twilio and Resend, with Admin grants rather than durable or verbal consent',async t=>{
   const f=setup(t);
@@ -243,4 +243,50 @@ test('a customer GPT call gets Grok send tools, the same instructions, and the h
     assert.equal((await invoke('send_email', { urls: ['https://bestdealon.app/'], topic: 'A page', newsletter_optin: false })).sent, true);
     assert.deepEqual(f.requests.map(row => [row.channel, row.to]), [['sms', caller], ['email', ['caller@example.invalid']]]);
   } finally { global.setTimeout = orig; }
+});
+
+test('signed production-style OpenAI sideband routes categorized missed topics and unresolved actions to their native Admin and daily briefing records',async t=>{
+  const f=setup(t,{ownerFlag:false,smsEnabled:false});
+  f.d.kbFor=()=>({answer:()=>({found:false})});
+  assert.deepEqual((await f.open()).body,{accepted:true});
+  const tool=(name,args,status)=>f.tool(null,args,name,status);
+  const manifest=f.accepts[0].tools.map(x=>x.name);
+  assert.ok(manifest.includes('transfer_to_human') && manifest.includes('note_unanswered') && manifest.includes('note_voice_followup'));
+  assert.ok(!manifest.includes('send_owner_test_sms'));
+  const sensitive='example-secret@example.invalid';
+  await tool('kb_answer',{question:'What are the business hours? '+sensitive});
+  await tool('note_unanswered',{question:'business hours for helper '+sensitive});
+  await tool('send_link_sms',{url:'https://bestdealon.app',note:sensitive});
+  await tool('transfer_to_human',{reason:sensitive});
+  assert.equal((await tool('note_voice_followup',{category:'feedback',note:sensitive})).ok,false);
+  assert.equal((await tool('note_voice_followup',{category:'feedback'})).ok,true);
+  await tool('note_voice_followup',{category:'email'},'cancelled');
+  f.ws.close();
+  assert.equal(f.requests.length,0);
+  const read=file=>fs.readFileSync(file,'utf8');
+  const raw=read(f.d.kbGapFile)+read(f.api.owner.files.events);
+  for (const secret of [sensitive,OWNER,'rtc_synthetic']) assert.ok(!raw.includes(secret));
+  const gaps=read(f.d.kbGapFile).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(gaps.map(x=>[x.tenant,x.question,x.reason]),[['bestdealon','Business hours or availability','model_unanswered']]);
+  const events=read(f.api.owner.files.events).trim().split('\n').map(JSON.parse).filter(x=>x.kind==='voice_followup');
+  assert.deepEqual(events.map(x=>x.category),['sms','transfer','feedback']);
+  const tenant=f.d.tenants.get('bestdealon');
+  const brief=f.api.owner.briefingPreview(tenant);
+  for (const term of ['3 items need follow-up','text request unresolved','transfer request unresolved','One question','Business hours or availability']) assert.ok(brief.includes(term),brief);
+  assert.ok(!brief.includes('email request unresolved'));
+  assert.ok(!f.api.owner.briefingPreview({...tenant,id:'different'}).includes('request unresolved'));
+});
+
+test('a later successful tool result clears a transient failure before daily reporting',async t=>{
+  const f=setup(t,{ownerFlag:false});
+  await f.open();
+  const call=(name,args)=>f.tool(null,args,name);
+  assert.equal((await call('send_link_sms',{url:'https://bestdealon.app'})).ok,false);
+  assert.equal((await call('note_voice_followup',{category:'sms'})).ok,true);
+  f.d.consent.record('bestdealon',OWNER,'inbound');
+  assert.equal((await call('set_text_number',{use_caller_id:true})).ok,true);
+  assert.equal((await call('send_link_sms',{url:'https://bestdealon.app'})).sent,true);
+  f.ws.close();
+  assert.equal(f.requests.length,1);
+  assert.ok(!f.api.owner.briefingPreview(f.d.tenants.get('bestdealon')).includes('text request unresolved'));
 });

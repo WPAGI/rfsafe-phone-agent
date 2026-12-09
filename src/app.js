@@ -53,7 +53,7 @@ function createApp(d) {
   // Best Deal On Verify by call + inbound claims (src/bdoverify.js). Flags default OFF; tenant bestdealon only.
   const bdo = require('./bdoverify');
   const bdoSite = d.bdoSite || new bdo.BdoSite({ url: (d.env || {}).BDO_SITE_URL, secret: (d.env || {}).BDO_CALLBOT_SHARED_SECRET });
-  const toolsFor = (t, callControl) => new Tools(t, { kbFor: d.kbFor, shopifyFor: d.shopifyFor, smsFor: d.smsFor, consent: d.consent, callControl: callControl || d.callControlFor(t), notify, approvals, log, now, rateLimit: d.rateLimit, websiteFetch: d.websiteFetch, sarFor: d.sarFor, emailFor: d.emailFor, emailLogFile: d.emailLogFile, sentMessages: d.sentMessages, kbGapFile: d.kbGapFile, newsletter: d.newsletter, env: d.env || {}, bdoSite });
+  const toolsFor = (t, callControl, kbGapFile = d.kbGapFile) => new Tools(t, { kbFor: d.kbFor, shopifyFor: d.shopifyFor, smsFor: d.smsFor, consent: d.consent, callControl: callControl || d.callControlFor(t), notify, approvals, log, now, rateLimit: d.rateLimit, websiteFetch: d.websiteFetch, sarFor: d.sarFor, emailFor: d.emailFor, emailLogFile: d.emailLogFile, sentMessages: d.sentMessages, kbGapFile, newsletter: d.newsletter, env: d.env || {}, bdoSite });
   const sec = (t, name) => resolveSecret(t, name, { env: d.env, store: d.secrets });
   const bdoVoiceEnv = d.env || {};
   const bdoVoiceTenant = d.tenants.get?.('bestdealon');
@@ -227,13 +227,20 @@ function createApp(d) {
         const maxSeconds = configuredCap != null && configuredCap !== '' && Number.isFinite(capNumber) && capNumber > 0
           ? Math.min(900, Math.max(1, capNumber))
           : Math.min(Number(tenant.max_call_seconds) || 120, 120);
-        const tools = owner.wrapTools(tenant, caller, toolsFor(tenant, callControl));
+        // OpenAI writes categorized, tenant-scoped follow-up only; the native Tools
+        // path must not also archive raw lookup questions for this voice session.
+        const followups = require('./bdo-voice-followups').createVoiceFollowups({
+          tenant, eventsFile:owner.files.events, gapsFile:d.kbGapFile, now,
+        });
+        const tools = owner.wrapTools(tenant, caller, toolsFor(tenant, callControl, null));
+        const reporting = { onTool:followups?.observe, onEnd:followups?.finish };
         if (testSetup) {
           return { afterHours, instructions:'Best Deal On phone assistant.', useToolsDerivedInstructions:true,
-            voice: 'marin', greeting, ...testSetup, callControl, tools, maxSeconds, toolDetail };
+            voice: 'marin', greeting, ...testSetup, ...reporting, onEnd:(...args) => { try { return testSetup.onEnd?.(...args); } finally { followups?.finish(); } }, callControl, tools, maxSeconds, toolDetail };
         }
-        return { afterHours, callControl, tools, maxSeconds, toolDetail, voice: 'marin', greeting,
-          instructions: buildInstructions(tenant, { afterHours, callerLast4: last4(caller), known, returning }) };
+        return { afterHours, callControl, tools:followups?.wrap(tools) || tools, ...reporting, maxSeconds, toolDetail, voice: 'marin', greeting,
+          instructions: buildInstructions(tenant, { afterHours, callerLast4: last4(caller), known, returning }) +
+            ' If the caller explicitly requests an action or review of feedback and it remains unresolved, call note_voice_followup with only its category. Do not claim that this schedules contact.' };
       },
       onError: (phase) => log('bdo.voice_pilot_error', { phase }),
       onDiagnostic: fields => log('bdo.openai_owner_delivery',fields),
