@@ -38,9 +38,11 @@ function createManagedVoice({ env = {}, tenant, getVoiceAdmin, grokSigningReady,
     if (existing) return existing.caller === params.From ? { provider:existing.provider, marker:existing.marker } : null;
     if (calls.size >= MAX_CALLS) return null;
     const choice = getVoiceAdmin()?.snapshotForRouting();
-    if (!choice?.key || !readyFor(choice.provider)) return null;
+    // No selection, an env-backed Grok choice, or a provider that is not ready: dial the
+    // unmarked Grok path. That is the line that already answers, with no route marker to bind.
+    if (!choice?.key || choice.direct === true || !readyFor(choice.provider)) return { provider:'grok', direct:true };
     const issued = marker.issue(params);
-    if (!issued) return null;
+    if (!issued) return { provider:'grok', direct:true };
     calls.set(params.CallSid, { ...choice, caller:params.From, marker:issued, expires:now + TTL });
     const sid = params.CallSid, expires = now + TTL;
     setTimeout(() => { if (calls.get(sid)?.expires === expires) calls.delete(sid); }, TTL).unref();

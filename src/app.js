@@ -58,6 +58,7 @@ function createApp(d) {
   const bdoVoiceEnv = d.env || {};
   const bdoVoiceTenant = d.tenants.get?.('bestdealon');
   let bdoVoiceAdmin = null;
+  // Off unless explicitly set. 0002 stays on the Grok SIP trunk until that flag is turned on.
   const managedBdoRouting = bdoVoiceEnv.BDO_VOICE_ADMIN_MANAGED_ROUTING === '1';
   const managedBdoVoice = d.mode === 'live' && (bdoVoiceEnv.BDO_VOICE_ADMIN_ENABLED === '1' || managedBdoRouting)
     ? createManagedVoice({ env:bdoVoiceEnv, tenant:bdoVoiceTenant,
@@ -68,7 +69,9 @@ function createApp(d) {
     bdoVoiceAdmin = createBdoVoiceAdmin({ enabled:true, tenant:bdoVoiceTenant, dataDir:d.dataDir,
       authToken:bdoVoiceEnv.BDO_VOICE_SITE_LINK_TOKEN ?? bdoVoiceEnv.BDO_VOICE_ADMIN_TOKEN, encryptionSecret:bdoVoiceEnv.BDO_VOICE_ADMIN_ENCRYPTION_KEY,
       validateKey:d.bdoVoiceKeyCheck || createProviderKeyCheck({ projectId:bdoVoiceEnv.BDO_OPENAI_PROJECT_ID }),
-      readyFor:provider => managedBdoVoice?.readyFor(provider) === true, clock:d.clock });
+      readyFor:provider => managedBdoVoice?.readyFor(provider) === true,
+      envKeys:{ grok:bdoVoiceEnv.XAI_API_KEY, openai:bdoVoiceEnv.BDO_OPENAI_API_KEY },
+      routingMode:managedBdoRouting ? 'managed_router_enabled' : 'legacy_router', clock:d.clock });
   }
   const managedGrokClaims = new Map();
   const bdoVerify = bdo.createBdoVerify({ env: d.env || {}, tenants: d.tenants, log, driver: d.bdoCallDriver, site: bdoSite, publicBaseUrl: d.publicBaseUrl,
@@ -177,11 +180,11 @@ function createApp(d) {
 
   const bdoPilot = (() => {
     if (d.mode !== 'live' || d.env?.BDO_VOICE_ROUTER_ENABLED !== '1') return null;
-    const { createProviderSetup, readOnlyPilotTools } = require('./bdo-provider-setup');
+    const { createProviderSetup } = require('./bdo-provider-setup');
     const setup = createProviderSetup({ env: d.env, findTenant: (num) => d.tenants.forNumber(num), callerIdFromSip, clock: d.clock });
     if (!setup) return null;
     const { createBdoVoiceRouter } = require('./bdo-voice-router');
-    const { createOpenAiInbound } = require('./bdo-openai-inbound');
+    const { createOpenAiInbound, createOpenAiCallControl } = require('./bdo-openai-inbound');
     const router = createBdoVoiceRouter({
       enabled: true, number: setup.number, readTwilio,
       accountSid: d.env.BDO_VOICE_TWILIO_ACCOUNT_SID || undefined,
@@ -206,12 +209,12 @@ function createApp(d) {
       prepareCall: async ({ caller, tenant }, { callId }) => {
         const afterHours = !inHours(tenant.hours, now());
         const known = knownCallerFor(tenant, caller);
-        const { returningCallerFor, welcomeBack, toolDetail } = require('./xai');
+        const { buildInstructions, returningCallerFor, last4, welcomeBack, toolDetail } = require('./xai');
         const returning = returningCallerFor(tenant, caller, d.newsletter, await bdoSiteProfile(tenant, caller, bdoSite));
         const greeting = known
           ? (returning?.firstName ? `Hi ${returning.firstName}, how can I help you?` : known.greeting || `Hi ${known.name}, how can I help you?`)
           : returning ? welcomeBack(returning, tenant) : tenant.disclosure.replace('{name}', tenant.name);
-        const callControl = { refer: async () => ({ ok: false }), hangup: async () => ({ ok: false }) };
+        const callControl = createOpenAiCallControl({ apiKey:managedBdoRouting ? undefined : setup.key, fetchImpl:d.bdoOpenAiFetch });
         const deliveryTools=ownerTest && require('./bdo-owner-test-dispatch').createBdoTestDispatch({
           tenant, caller, callId, ownerPhone:bdoVoiceEnv.BDO_OWNER_TEST_CALLER, ownerEmail:bdoVoiceEnv.BDO_OWNER_TEST_EMAIL,
           deps:{...d,log},
@@ -219,10 +222,18 @@ function createApp(d) {
         const testSetup = ownerTest?.forCall({ tenant, caller, callId, deliveryTools,
           smsReady:d.bdoOwnerDeliveryReady?.(tenant,'sms')===true,
           emailReady:d.bdoOwnerDeliveryReady?.(tenant,'email')===true });
-        return { afterHours, instructions:'Best Deal On phone assistant.', useToolsDerivedInstructions:true,
-          voice: 'marin', greeting, ...testSetup,
-          tools: readOnlyPilotTools(owner.wrapTools(tenant, caller, toolsFor(tenant, callControl))),
-          maxSeconds: Math.min(Number(tenant.max_call_seconds) || 120, 120), toolDetail };
+        const configuredCap = bdoVoiceEnv.BDO_OPENAI_MAX_CALL_SECONDS;
+        const capNumber = Number(configuredCap);
+        const maxSeconds = configuredCap != null && configuredCap !== '' && Number.isFinite(capNumber) && capNumber > 0
+          ? Math.min(900, Math.max(1, capNumber))
+          : Math.min(Number(tenant.max_call_seconds) || 120, 120);
+        const tools = owner.wrapTools(tenant, caller, toolsFor(tenant, callControl));
+        if (testSetup) {
+          return { afterHours, instructions:'Best Deal On phone assistant.', useToolsDerivedInstructions:true,
+            voice: 'marin', greeting, ...testSetup, callControl, tools, maxSeconds, toolDetail };
+        }
+        return { afterHours, callControl, tools, maxSeconds, toolDetail, voice: 'marin', greeting,
+          instructions: buildInstructions(tenant, { afterHours, callerLast4: last4(caller), known, returning }) };
       },
       onError: (phase) => log('bdo.voice_pilot_error', { phase }),
       onDiagnostic: fields => log('bdo.openai_owner_delivery',fields),

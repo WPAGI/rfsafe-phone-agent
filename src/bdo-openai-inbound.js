@@ -36,7 +36,33 @@ const TEST_URL = 'https://bestdealon.app/';
 const APPROVAL_WINDOW_MS = 120000;
 const SEND_NOT_AVAILABLE = () => ({ ok: false, sent: false, error: 'owner_test_not_available' });
 
-// The provider sees exactly the actions present in this session, not the Grok tool vocabulary.
+function sessionLimitSeconds(value) {
+  const n = Number(value);
+  const chosen = Number.isFinite(n) && n > 0 ? n : 180;
+  return Math.min(900, Math.max(1, chosen));
+}
+
+function createOpenAiCallControl({ apiKey, fetchImpl = globalThis.fetch } = {}) {
+  let key = typeof apiKey === 'string' && apiKey.trim() ? apiKey : null;
+  async function post(callId, actionName, payload) {
+    if (!key || typeof callId !== 'string' || !CALL_ID.test(callId)) return { ok: false, status: 0 };
+    try {
+      const response = await fetchImpl(API + encodeURIComponent(callId) + '/' + actionName, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(3500),
+        headers: { Authorization: 'Bearer ' + key, ...(payload ? { 'Content-Type': 'application/json' } : {}) },
+        body: payload ? JSON.stringify(payload) : '{}',
+      });
+      return { ok: actionName === 'refer' ? response.status === 200 : response.ok, status: response.status };
+    } catch { return { ok: false, status: 0 }; }
+  }
+  return {
+    setKey(next) { if (typeof next === 'string' && next.trim()) key = next; },
+    refer: (callId, targetUri) => post(callId, 'refer', { target_uri: String(targetUri || '') }),
+    hangup: (callId) => post(callId, 'hangup'),
+  };
+}
+
+// Owner-test sessions use this prompt. Customer calls keep the Grok instructions instead.
 function buildPilotInstructions(defs) {
   const channels=Object.entries(OWNER_SEND).filter(([name])=>defs.some(def=>def.name===name));
   const common=[
@@ -61,9 +87,10 @@ function buildPilotInstructions(defs) {
   ].join('\n');
 }
 
-// Only trusted application config can supply ownerTestSend. The model sees two
-// argument-less capabilities, never credentials, recipients or approval data.
+// Without an owner-test policy the session keeps the Grok tools. With one, the model
+// only sees lookup tools plus the fixed owner-test sends, and every gate is logged.
 function restrictPilotTools(tools, policy, auth, id, clock, trace = () => {}) {
+  if (!policy) return tools;
   const readDefs = tools.definitions().filter(def => LOOKUP_TOOLS.has(def?.name));
   const caller = auth.caller;
   const sms = policy?.smsRecipient;
@@ -290,6 +317,7 @@ function createOpenAiInbound({ enabled = false, apiKey, keyFromAuthorization = f
           try{onDiagnostic({call_tag:callTag,phase,...fields});}catch{}
         };
         const configuredCall = await prepareCall(callAuth, { eventId, callId: id });
+        try { configuredCall?.callControl?.setKey?.(callKey); } catch { /* a control hook must not block accept */ }
         const call = configuredCall && { ...configuredCall, tools: typeof configuredCall.tools?.definitions === 'function'
           && typeof configuredCall.tools.ctxCall === 'function'
           ? restrictPilotTools(configuredCall.tools, configuredCall.ownerTestSend, callAuth, id, clock, trace) : null };
@@ -299,7 +327,7 @@ function createOpenAiInbound({ enabled = false, apiKey, keyFromAuthorization = f
           typeof call.tools?.definitions !== 'function' || typeof call.tools.ctxCall !== 'function') throw new Error('invalid_call_setup');
         const defs = call.tools.definitions();
         if (!Array.isArray(defs) || defs.some(d => d?.type !== 'function' || typeof d.name !== 'string')) throw new Error('invalid_tools');
-        const maxSeconds = Math.min(600, Math.max(1, Number(call.maxSeconds) || 180));
+        const maxSeconds = sessionLimitSeconds(call.maxSeconds);
         const instructions=call.useToolsDerivedInstructions===true?buildPilotInstructions(defs):call.instructions;
         const availability={owner_scope:call.ownerTestSend?.enabled===true,
           sms:defs.some(d=>d.name==='send_owner_test_sms'),email:defs.some(d=>d.name==='send_owner_test_email')};
@@ -325,4 +353,4 @@ function createOpenAiInbound({ enabled = false, apiKey, keyFromAuthorization = f
   };
 }
 
-module.exports = { createOpenAiInbound, createOpenAiVerifier, openNodeSocket };
+module.exports = { createOpenAiInbound, createOpenAiVerifier, createOpenAiCallControl, sessionLimitSeconds, openNodeSocket };
