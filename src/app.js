@@ -20,6 +20,7 @@ const { ADMIN_PATH: BDO_VOICE_ADMIN_PATH, createBdoVoiceAdmin, createProviderKey
 const { createOps: createBdoOps, P: BDO_OPS_PREFIX } = require('./bdo-ops-read');
 const { createBdoParity, PREFIX: BDO_PARITY_PREFIX } = require('./bdo-admin-parity');
 const { mountBdoSiteMail, PREFIX: BDO_SITEMAIL_PREFIX } = require('./bdo-sitemail-host');
+const { PATH: BDO_VOICE_TRANSFER_SETTINGS_PATH, createBdoVoiceTransferSettings } = require('./bdo-voice-transfer-settings');
 const { createManagedVoice } = require('./bdo-managed-voice');
 const { APPROVAL_PATH: BDO_VOICE_TEST_APPROVAL_PATH, createBdoOwnerTestRoute } = require('./bdo-owner-test-route');
 
@@ -73,6 +74,11 @@ function createApp(d) {
       envKeys:{ grok:bdoVoiceEnv.XAI_API_KEY, openai:bdoVoiceEnv.BDO_OPENAI_API_KEY },
       routingMode:managedBdoRouting ? 'managed_router_enabled' : 'legacy_router', clock:d.clock });
   }
+  const bdoVoiceTransferSettings = createBdoVoiceTransferSettings({
+    enabled: d.mode === 'live' && bdoVoiceEnv.BDO_VOICE_ADMIN_ENABLED === '1' && bdoVoiceTenant?.brand?.site === 'bestdealon.app',
+    tenants: d.tenants,
+    authToken: bdoVoiceEnv.BDO_VOICE_SITE_LINK_TOKEN ?? bdoVoiceEnv.BDO_VOICE_ADMIN_TOKEN
+  });
   const managedGrokClaims = new Map();
   const bdoVerify = bdo.createBdoVerify({ env: d.env || {}, tenants: d.tenants, log, driver: d.bdoCallDriver, site: bdoSite, publicBaseUrl: d.publicBaseUrl,
     verifyTwilio: (t, params, req) => verifyTenantTwilio(t, sec, d.publicBaseUrl + req.url, params, req.headers) });
@@ -670,6 +676,7 @@ function createApp(d) {
       }
       if (u.pathname.startsWith(BDO_PARITY_PREFIX)) return await bdoParity.route(req,res,u);
       if (u.pathname.startsWith(BDO_OPS_PREFIX)) return await bdoOps.route(req, res, u);
+      if (u.pathname === BDO_VOICE_TRANSFER_SETTINGS_PATH) return bdoVoiceTransferSettings ? await bdoVoiceTransferSettings(req,res) : json(res,404,{error:"not_found"});
       if (u.pathname === BDO_VOICE_TEST_APPROVAL_PATH) {
         return bdoPilot?.ownerTest ? await bdoPilot.ownerTest.route(req,res) : json(res,404,{error:'not_found'});
       }
