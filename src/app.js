@@ -4,7 +4,7 @@
 const { URL } = require('url');
 const { readBody, safeEq, fp, appendJsonl } = require('./util');
 const { normNumber, resolveSecret } = require('./tenants');
-const { WebhookVerifier, sipHeader, callerIdFromSip, CallSession, buildInstructions } = require('./xai');
+const { WebhookVerifier, sipHeader, callerIdFromSip, CallSession } = require('./xai');
 const { verifyTenantTwilio, parseSignatureSettings, twiml, sendCustomerSms } = require('./twilio');
 const { Tools, Approvals, inHours } = require('./tools');
 const { quickSmsReply, answerSms, smsConvoId, buildSmsInstructions, SmsMemory, isSalesPitch } = require('./sms');
@@ -206,7 +206,7 @@ function createApp(d) {
       prepareCall: async ({ caller, tenant }, { callId }) => {
         const afterHours = !inHours(tenant.hours, now());
         const known = knownCallerFor(tenant, caller);
-        const { returningCallerFor, last4, welcomeBack, toolDetail } = require('./xai');
+        const { returningCallerFor, welcomeBack, toolDetail } = require('./xai');
         const returning = returningCallerFor(tenant, caller, d.newsletter, await bdoSiteProfile(tenant, caller, bdoSite));
         const greeting = known
           ? (returning?.firstName ? `Hi ${returning.firstName}, how can I help you?` : known.greeting || `Hi ${known.name}, how can I help you?`)
@@ -219,16 +219,13 @@ function createApp(d) {
         const testSetup = ownerTest?.forCall({ tenant, caller, callId, deliveryTools,
           smsReady:d.bdoOwnerDeliveryReady?.(tenant,'sms')===true,
           emailReady:d.bdoOwnerDeliveryReady?.(tenant,'email')===true });
-        const instructions = buildInstructions(tenant, { afterHours, callerLast4: last4(caller), known, returning })
-          + '\nThis is an inbound test. Do not take a message, transfer, place an order, change records, or offer to enroll anyone in a newsletter.'
-          + (testSetup
-            ? ' If the caller requests a test text or email, use only the corresponding send_owner_test tool after separate approval in authenticated Admin. Do not ask for phone numbers or addresses. If the tool reports sent:true, say the provider accepted it and that arrival is not confirmed. Otherwise say the send was not confirmed.'
-            : ' Lookup only: do not offer or claim to send a text or email. Say these actions are unavailable in this test if asked.');
-        return { afterHours, instructions, voice: 'marin', greeting, ...testSetup,
+        return { afterHours, instructions:'Best Deal On phone assistant.', useToolsDerivedInstructions:true,
+          voice: 'marin', greeting, ...testSetup,
           tools: readOnlyPilotTools(owner.wrapTools(tenant, caller, toolsFor(tenant, callControl))),
           maxSeconds: Math.min(Number(tenant.max_call_seconds) || 120, 120), toolDetail };
       },
       onError: (phase) => log('bdo.voice_pilot_error', { phase }),
+      onDiagnostic: fields => log('bdo.openai_owner_delivery',fields),
     });
     return { router, incoming, ownerTest };
   })();

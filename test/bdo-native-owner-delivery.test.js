@@ -38,7 +38,8 @@ function setup(t,{ownerFlag=true,smsReply={sid:matchSid,status:'queued'},emailRe
     BDO_VOICE_OWNER_SEND_TEST_ENABLED:ownerFlag?'1':'0',BDO_OWNER_TEST_CALLER:OWNER,BDO_OWNER_TEST_EMAIL:MAIL,BDO_VOICE_SITE_LINK_TOKEN:TOKEN,
     PUBLIC_BASE_URL:BASE,
   };
-  const d=buildDeps({mode:'demo',tenantsDir,dataDir,env,log:()=>{}});
+  const diagnostics=[];
+  const d=buildDeps({mode:'demo',tenantsDir,dataDir,env,log:(name,fields)=>{if(name==='bdo.openai_owner_delivery')diagnostics.push(fields);}});
   // Exercise application live-pilot composition so no default stubs can mask transport behavior.
   // Everything that could connect externally is replaced with an explicit in-process test transport.
   d.mode='live';d.clock=()=>fixedTime;
@@ -99,7 +100,7 @@ function setup(t,{ownerFlag=true,smsReply={sid:matchSid,status:'queued'},emailRe
     await new Promise(r=>setImmediate(r));
     return JSON.parse(ws.output.find(x=>x.item?.call_id===call_id)?.item.output??'null');
   }
-  return {d,request,open,allow,tool,requests,accepts,status:()=>request(AP,{headers:{authorization:'Bearer '+TOKEN}})};
+  return {d,request,open,allow,tool,requests,accepts,diagnostics,ws,status:()=>request(AP,{headers:{authorization:'Bearer '+TOKEN}})};
 }
 test('real app environment pilot uses native Twilio and Resend, with Admin grants rather than durable or verbal consent',async t=>{
   const f=setup(t);
@@ -151,4 +152,63 @@ test('site consent opt-outs and bad provider receipts are fail-closed and never 
   for(const c of ['sms','email','sms','email']) assert.equal((await failed.tool(c)).sent,false);
   assert.deepEqual(failed.requests.map(x=>x.channel),['sms','email']);
   assert.deepEqual((await failed.status()).body.delivery,{sms:'unconfirmed',email:'unconfirmed'});
+});
+
+test('spoken two-channel owner request has a consistent tools-derived contract and safe diagnostics',async t=>{
+  const f=setup(t);
+  await f.open();
+  const config=f.accepts[0];
+  const spoken='could you email me and maybe text me a link';
+  assert.match(config.instructions,new RegExp(spoken));
+  assert.match(config.instructions,/You cannot see the private Admin approval; the tool checks it/);
+  assert.doesNotMatch(config.instructions,/set_email_address|set_text_number|send_link_sms|transfer_to_human|newsletter|inbound test|caller-ID match/);
+  const definitions=config.tools.filter(x=>x.name.startsWith('send_owner_test'));
+  assert.deepEqual(definitions.map(x=>x.name).sort(),['send_owner_test_email','send_owner_test_sms']);
+  assert.ok(definitions.every(x=>x.parameters.additionalProperties===false && !Object.keys(x.parameters.properties).length));
+  f.ws.emit({type:'session.created',session:{tools:config.tools,internal_only:'DO_NOT_LOG_PROVIDER_FIELDS'}});
+  // Script the documented Realtime events after the natural-language turn, not an actual model response.
+  // The assertions above verify the instructions given to a real provider; this fixture verifies resulting wiring.
+  let turn=0;
+  const roleTurn=async()=>{
+    f.ws.emit({type:'conversation.item.input_audio_transcription.completed',transcript:spoken});
+    const response_id='intent_response_'+ ++turn;
+    const ids=['email','sms'].map(channel=>{
+      const call_id='intent_'+channel+'_'+turn;
+      f.ws.emit({type:'response.function_call_arguments.done',call_id,response_id,name:'send_owner_test_'+channel,arguments:'{}'});
+      return call_id;
+    });
+    f.ws.emit({type:'response.done',response:{id:response_id,status:'completed'}});
+    await new Promise(r=>setImmediate(r));
+    return ids.map(id=>JSON.parse(f.ws.output.find(x=>x.item?.call_id===id).item.output));
+  };
+  const denied=await roleTurn();
+  assert.ok(denied.every(x=>x.error==='owner_approval_required'&&x.sent===false));
+  assert.equal(f.requests.length,0);
+  assert.equal((await f.allow(['sms','email'])).status,200);
+  const approved=await roleTurn();
+  assert.ok(approved.every(x=>x.sent===true));
+  assert.deepEqual(f.requests.map(x=>x.channel).sort(),['email','sms']);
+  f.ws.close();
+  assert.ok(f.diagnostics.some(x=>x.phase==='accept_tool_manifest'&&x.owner_scope&&x.sms&&x.email));
+  assert.ok(f.diagnostics.some(x=>x.phase==='sideband_ready'));
+  assert.ok(f.diagnostics.some(x=>x.phase==='session_tool_readback'&&x.sms&&x.email));
+  assert.ok(f.diagnostics.some(x=>x.phase==='owner_gate'&&x.reason==='approval_required'));
+  assert.ok(f.diagnostics.some(x=>x.phase==='owner_gate'&&x.reason==='approval_consumed'));
+  assert.equal(f.diagnostics.filter(x=>x.phase==='owner_result'&&x.result==='provider_accepted').length,2);
+  assert.ok(f.diagnostics.some(x=>x.phase==='finish'&&x.owner_invocations===4));
+  const audit=JSON.stringify(f.diagnostics);
+  for(const forbidden of [spoken,OWNER,MAIL,TARGET,TOKEN,'DO_NOT_LOG_PROVIDER_FIELDS','rtc_synthetic',matchSid,matchMail])
+    assert.ok(!audit.includes(forbidden));
+});
+
+test('new instructions never advertise a channel missing from the exact model manifest',async t=>{
+  const smsOff=setup(t,{smsEnabled:false});
+  await smsOff.open();
+  const cfg=smsOff.accepts[0];
+  assert.match(cfg.instructions,/call send_owner_test_email with \{\}/);
+  assert.doesNotMatch(cfg.instructions,/send_owner_test_sms/);
+  const lookup=setup(t,{ownerFlag:false});
+  await lookup.open();
+  assert.match(lookup.accepts[0].instructions,/lookup-only/);
+  assert.doesNotMatch(lookup.accepts[0].instructions,/send_owner_test_|set_email_address/);
 });
