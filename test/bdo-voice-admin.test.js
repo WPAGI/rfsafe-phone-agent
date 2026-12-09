@@ -46,12 +46,11 @@ async function listen(t, config = {}) {
   }
   return { dataDir, request, admin, post: (action,provider,key) => request({ method:'POST', body:{ action,provider,...(key !== undefined ? { key } : {}) } }) };
 }
-function card(connected) {
-  return { connected, server_available:false, source:connected ? 'entered' : null };
+function card(connected, enabled, ready=connected) {
+  return { connected, enabled, ready, can_activate:ready, server_available:false, source:connected ? 'entered' : null };
 }
-function expected(active, grokConnected = false, openAiConnected = false, selected) {
-  const sel = arguments.length >= 4 ? selected : (active == null ? 'grok' : active);
-  return { active, selected:sel, answering:'grok', providers:{ grok:card(grokConnected), openai:card(openAiConnected) } };
+function expected(active, grokConnected=false, openAiConnected=false, selected='grok', {grokEnabled=true, openEnabled=false, openReady=openAiConnected}={}) {
+  return {active, selected, answering:active, providers:{grok:card(grokConnected,grokEnabled),openai:card(openAiConnected,openEnabled,openReady)}};
 }
 
 test('managed status empty; authorization, same-site browser signals, strict path, and feature/tenant/key gates', async t => {
@@ -74,15 +73,21 @@ test('complete owner lifecycle with persisted disconnect tombstones and audit me
   assert.deepEqual((await f.request()).body, expected(null));
   assert.deepEqual((await f.post('save','grok',grok)).body, expected('grok',true));
   assert.deepEqual((await f.post('save','openai',openai)).body, expected('grok',true,true));
-  assert.deepEqual((await f.post('activate','openai')).body, expected('openai',true,true));
-  assert.deepEqual((await f.post('remove','grok')).body, expected('openai',false,true));
-  assert.deepEqual((await f.post('save','grok',grok)).body, expected('openai',true,true));
-  assert.deepEqual((await f.post('remove','openai')).body, expected('grok',true,false));
-  assert.deepEqual((await (await listen(t, { dataDir:f.dataDir })).request()).body, expected('grok',true,false));
-  assert.deepEqual((await f.post('activate','grok')).body, expected('grok',true));
-  assert.deepEqual((await f.post('remove','grok')).body, expected(null,false,false,null));
-  assert.deepEqual((await (await listen(t, { dataDir:f.dataDir })).request()).body, expected(null,false,false,null));
-  assert.deepEqual((await f.post('save','openai',openai)).body, expected('openai',false,true));
+  assert.deepEqual((await f.post('activate','openai')).body, expected('openai',true,true,'openai',{openEnabled:true}));
+  let result = (await f.post('deactivate','openai')).body;
+  assert.equal(result.active,'grok');
+  assert.equal(result.providers.openai.connected,true);
+  assert.equal(result.providers.openai.enabled,false);
+  result = (await f.post('remove','grok')).body;
+  assert.equal(result.active,null);
+  assert.equal(result.providers.grok.connected,false);
+  assert.equal((await (await listen(t, {dataDir:f.dataDir})).request()).body.active,null);
+  result = (await f.post('save','grok',grok)).body;
+  assert.equal(result.active,null);
+  assert.equal(result.providers.grok.connected,true);
+  assert.equal((await f.post('activate','grok')).body.active,'grok');
+  assert.equal((await f.post('activate','openai')).body.active,'openai');
+  assert.equal((await f.post('remove','openai')).body.active,'grok');
   const file = path.join(f.dataDir,'bdo-voice-providers.enc.json');
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   const body = fs.readFileSync(file, 'utf8');
@@ -95,16 +100,16 @@ test('complete owner lifecycle with persisted disconnect tombstones and audit me
 
 test('readiness, provider rejection, parse failure and bounded body do not change state', async t => {
   const f = await listen(t,{ readyFor:p => p === 'grok' });
-  assert.equal((await f.post('save','openai',openai)).status,409);
-  assert.deepEqual((await f.request()).body,expected(null));
+  assert.equal((await f.post('save','openai',openai)).status,200);
+  assert.deepEqual((await f.request()).body,expected(null,false,true,'grok',{openReady:false}));
   await f.post('save','grok',grok);
-  assert.deepEqual((await f.post('save','openai',openai)).body,expected('grok',true,true));
+  assert.deepEqual((await f.post('save','openai',openai)).body,expected('grok',true,true,'grok',{openReady:false}));
   assert.equal((await f.post('activate','openai')).status,409);
   assert.equal((await f.post('save','grok','spaces denied')).status,422);
   for (const body of ['{','x'.repeat(4000),{action:'remove',provider:'grok',key:grok},{action:'save',provider:'other',key:grok}]) {
     assert.equal((await f.request({method:'POST',body})).status,400);
   }
-  assert.deepEqual((await f.request()).body,expected('grok',true,true));
+  assert.deepEqual((await f.request()).body,expected('grok',true,true,'grok',{openReady:false}));
 });
 
 test('restart under wrong encryption key, corrupt ciphertext, and concurrent lock fail closed', async t => {
@@ -172,37 +177,48 @@ test('fixed authentication GET probes use only known hosts, no redirect, no resp
   }
 });
 
-test('server env keys link only when asked, grok starts selected, and an unlink stays disconnected', async t => {
-  const envGrok = 'xai-envonly' + 'E'.repeat(24), envOpen = 'sk-envonly' + 'E'.repeat(24);
-  let sawEnvOpen = false;
-  const f = await listen(t, { secrets:[envGrok, envOpen], envKeys:{ grok:envGrok, openai:envOpen },
-    validateKey: async (provider, key) => { if (provider === 'openai' && key === envOpen) sawEnvOpen = true; return 'valid'; } });
-  const idle = { connected:false, server_available:true, source:null };
-  const linked = { connected:true, server_available:true, source:'server' };
-  assert.deepEqual((await f.request()).body, { active:null, selected:'grok', answering:'grok', providers:{ grok:idle, openai:idle } });
-  assert.equal(f.admin.snapshotForRouting(), null);
-  const bound = await f.request({ method:'POST', body:{ action:'bind_server', provider:'grok', confirm:'USE_SERVER_CREDENTIAL' } });
-  assert.equal(bound.status, 200);
-  assert.deepEqual(bound.body.providers.grok, linked);
-  assert.equal(bound.body.selected, 'grok');
-  assert.equal(bound.body.active, 'grok');
-  assert.equal(bound.body.answering, 'grok');
-  assert.deepEqual(f.admin.snapshotForRouting(), { provider:'grok', key:envGrok, direct:true });
-  assert.equal((await f.request({ method:'POST', body:{ action:'bind_server', provider:'openai', confirm:'USE_SERVER_CREDENTIAL' } })).body.selected, 'grok');
-  const activated = await f.post('activate', 'openai');
-  assert.equal(activated.status, 200);
-  assert.equal(activated.body.active, 'openai');
-  assert.equal(activated.body.selected, 'openai');
-  assert.equal(sawEnvOpen, true);
-  assert.deepEqual(f.admin.snapshotForRouting(), { provider:'openai', key:envOpen, direct:false });
-  const removed = await f.post('remove', 'openai');
-  assert.deepEqual(removed.body.providers.openai, idle);
-  assert.equal(removed.body.selected, 'grok');
-  const stored = fs.readFileSync(path.join(f.dataDir, 'bdo-voice-providers.enc.json'), 'utf8');
-  assert.ok(!stored.includes(envGrok) && !stored.includes(envOpen));
-  const again = await listen(t, { dataDir:f.dataDir, secrets:[envGrok, envOpen], envKeys:{ grok:envGrok, openai:envOpen } });
-  assert.equal((await again.request()).body.providers.openai.connected, false);
-  assert.equal((await f.post('remove', 'grok')).body.providers.grok.connected, false);
-  assert.equal((await f.request()).body.providers.grok.connected, false);
-  assert.equal((await f.request()).body.selected, null);
+test('autodetect verifies exact configured keys; deactivate, explicit reactivation and X survive restart and rotation', async t => {
+  const bad = 'sk-bad'+'L'.repeat(24), rotated = 'sk-rotated'+'K'.repeat(24);
+  const keys={grok,openai:bad};
+  const probed=[];
+  const validateKey=async(p,k)=>{probed.push([p,k]);return k === bad ? 'invalid' : 'valid';};
+  const f=await listen(t,{envKeys:keys,validateKey,routingMode:'managed_router_enabled',secrets:[bad,rotated]});
+  let result=(await f.request()).body;
+  assert.equal(result.providers.grok.source,'server');
+  assert.equal(result.providers.openai.connected,false);
+  assert.equal(result.active,'grok');
+  keys.openai=openai;
+  result=(await f.request()).body;
+  assert.equal(result.providers.openai.connected,true);
+  assert.equal(result.providers.openai.enabled,false);
+  assert.equal(result.active,'grok');
+  assert.equal((await f.post('activate','openai')).body.active,'openai');
+  assert.equal((await f.post('deactivate','openai')).body.active,'grok');
+  const again=await listen(t,{dataDir:f.dataDir,envKeys:{grok,openai:rotated},validateKey,secrets:[rotated]});
+  assert.equal((await again.request()).body.providers.openai.enabled,false);
+  assert.equal((await again.post('activate','openai')).body.active,'openai');
+  assert.equal((await again.post('remove','openai')).body.providers.openai.connected,false);
+  const after=await listen(t,{dataDir:f.dataDir,envKeys:{grok,openai},validateKey,routingMode:'legacy_router'});
+  const count=probed.length;
+  assert.equal((await after.request()).body.providers.openai.connected,false);
+  assert.equal((await after.post('activate','openai')).status,409);
+  assert.ok(!probed.slice(count).some(([p])=>p==='openai'));
+  assert.equal((await after.post('deactivate','grok')).body.answering,'grok');
+  assert.equal(await after.admin.snapshotForRouting(),null);
+  assert.equal((await after.post('bind_server','openai')).status,400);
+});
+
+test('failed readiness uses only other enabled ready provider and never rewrites preference', async t=>{
+  let time=1000, failed=false;
+  const f=await listen(t,{envKeys:{grok,openai},routingMode:'managed_router_enabled',clock:()=>time,
+    validateKey:async p=>p === 'openai' && failed ? 'unavailable' : 'valid'});
+  assert.equal((await f.post('activate','openai')).body.selected,'openai');
+  failed=true; time+=60100;
+  assert.deepEqual(await f.admin.snapshotForRouting(),{provider:'grok',key:grok,direct:true});
+  assert.equal((await f.request()).body.selected,'openai');
+  assert.equal((await f.post('deactivate','grok')).body.active,null);
+  assert.equal(await f.admin.snapshotForRouting(),null);
+  failed=false; time+=5100;
+  assert.deepEqual(await f.admin.snapshotForRouting(),{provider:'openai',key:openai,direct:false});
+  assert.equal((await f.request()).body.selected,'openai');
 });

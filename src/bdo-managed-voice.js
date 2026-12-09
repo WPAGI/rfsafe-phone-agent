@@ -31,22 +31,26 @@ function createManagedVoice({ env = {}, tenant, getVoiceAdmin, grokSigningReady,
   // Called once by the authenticated inbound Twilio route before the bridge exists.
   // Selection and credentials are pinned together. A webhook already issued before a
   // change can finish setup, even after an admin switch or provider removal.
-  function routeForCall(params) {
+  async function routeForCall(params) {
     const now = clock(); prune(now);
     if (!SID.test(params.CallSid || '') || !E164.test(params.From || '')) return null;
+    const result = state => state.direct
+      ? {provider:'grok',direct:true} : {provider:state.provider,marker:state.marker};
     const existing = calls.get(params.CallSid);
-    if (existing) return existing.caller === params.From ? { provider:existing.provider, marker:existing.marker } : null;
+    if (existing) return existing.caller === params.From ? result(existing) : null;
     if (calls.size >= MAX_CALLS) return null;
-    const choice = getVoiceAdmin()?.snapshotForRouting();
-    // No selection, an env-backed Grok choice, or a provider that is not ready: dial the
-    // unmarked Grok path. That is the line that already answers, with no route marker to bind.
-    if (!choice?.key || choice.direct === true || !readyFor(choice.provider)) return { provider:'grok', direct:true };
-    const issued = marker.issue(params);
-    if (!issued) return { provider:'grok', direct:true };
-    calls.set(params.CallSid, { ...choice, caller:params.From, marker:issued, expires:now + TTL });
-    const sid = params.CallSid, expires = now + TTL;
+    const choice = await getVoiceAdmin()?.snapshotForRouting();
+    const raced = calls.get(params.CallSid);
+    if (raced) return raced.caller === params.From ? result(raced) : null;
+    if (calls.size >= MAX_CALLS || !choice?.key || !readyFor(choice.provider)) return null;
+    const direct = choice.direct === true && choice.provider === 'grok';
+    const issued = direct ? null : marker.issue(params);
+    if (!direct && !issued) return null;
+    const sid = params.CallSid, expires = clock() + TTL;
+    const state = { ...choice, direct, caller:params.From, marker:issued, expires };
+    calls.set(sid,state);
     setTimeout(() => { if (calls.get(sid)?.expires === expires) calls.delete(sid); }, TTL).unref();
-    return { provider:choice.provider, marker:issued };
+    return result(state);
   }
   function suppliedMarker(data) {
     if (!Array.isArray(data?.sip_headers) || data.sip_headers.length > 100) return { present:false };

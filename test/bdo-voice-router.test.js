@@ -116,16 +116,15 @@ test('withheld caller goes to Grok without issuing an OpenAI marker', async (t) 
   assert.equal(calls, 0);
 });
 
-test('managed routing with an empty selection dials Grok and never the unavailable fallback', async (t) => {
-  const fallback = '<Response><Say>assistant unavailable</Say></Response>';
-  for (const managedRouteForCall of [async () => null, async () => { throw new Error('selection failed'); },
-      async () => ({ provider:'grok', direct:true })]) {
-    const client = await fixture(t, { managedRouteForCall, safeFallback: () => fallback,
-      providerFor: () => assert.fail('legacy provider must not run') });
-    const result = await client();
-    expectSip(result, grok);
-    assert.doesNotMatch(result.body, /unavailable|X-BDO-Route/);
+test('managed routing never bypasses settings on empty selection, exceptions or malformed explicit choice', async t => {
+  const fallback='<Response><Say>assistant unavailable</Say></Response>';
+  for(const managedRouteForCall of [async()=>null,async()=>{throw new Error('selection failed');},
+      async()=>({provider:'grok'}),async()=>({provider:'openai',direct:true})]) {
+    const client=await fixture(t,{managedRouteForCall,safeFallback:()=>fallback,
+      providerFor:()=>assert.fail('legacy provider must not run')});
+    assert.equal((await client()).body,fallback);
   }
+  expectSip(await (await fixture(t,{managedRouteForCall:async()=>({provider:'grok',direct:true})}))(),grok);
 });
 
 test('a signed Twilio request routes to Grok or a signed OpenAI call from the selection', async (t) => {
@@ -160,16 +159,22 @@ test('a signed Twilio request routes to Grok or a signed OpenAI call from the se
   const fallback = '<Response><Say>assistant unavailable</Say></Response>';
   const client = await fixture(t, { openAiProjectId:project, managedRouteForCall:params => managed.routeForCall(params),
     safeFallback:() => fallback, providerFor:() => assert.fail('legacy provider must not run') });
-  await post('bind_server', 'grok', { confirm:'USE_SERVER_CREDENTIAL' });
-  await post('bind_server', 'openai', { confirm:'USE_SERVER_CREDENTIAL' });
   const grokCall = await client();
   expectSip(grokCall, grok);
   assert.doesNotMatch(grokCall.body, /unavailable|api.openai.com|X-BDO-Route/);
   await post('activate', 'openai');
+  expectSip(await client(),grok); // A retry for the same Twilio call keeps its original choice.
   const gptCall = await client({ params:{ ...fields, CallSid:'CA' + '2'.repeat(32) } });
   assert.equal(gptCall.status, 200);
   assert.match(gptCall.body, /sip:proj_OnlyFixture123@sip\.api\.openai\.com;transport=tls;secure=true\?X-BDO-Route=[A-Za-z0-9_.~-]{10,}/);
   assert.doesNotMatch(gptCall.body, /unavailable|xai-routekey|sk-routekey/);
+  await post('deactivate','openai');
+  expectSip(await client({params:{...fields,CallSid:'CA'+'3'.repeat(32)}}),grok);
+  await post('deactivate','grok');
+  assert.equal((await client({params:{...fields,CallSid:'CA'+'4'.repeat(32)}})).body,fallback);
+  await post('activate','openai');
+  assert.match((await client({params:{...fields,CallSid:'CA'+'5'.repeat(32)}})).body,/sip\.api\.openai\.com/);
+
 });
 
 test('destination override request fields are ignored and malformed admin selections fail closed', async (t) => {

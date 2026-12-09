@@ -27,14 +27,13 @@ function xmlTest(router, p) {
   let code, xml;
   return router(req,{writeHead:s=>{code=s;},end:s=>{xml=s;}}).then(()=>({code,xml}));
 }
-test('managed TwiML never falls back to an env provider; empty selection dials Grok; bound dial snapshots survive switch/removal in same process', async () => {
+test('managed TwiML never falls back to an env provider; empty selection uses safe fallback; bound dial snapshots survive switch/removal in same process', async () => {
   const f=managedFixture();
   const fallback='<Response><Say>Unavailable</Say></Response>';
-  const grokDial='<?xml version="1.0" encoding="UTF-8"?><Response><Dial answerOnBridge="true" timeout="20"><Sip>sip:'+to+'@sip.voice.x.ai;transport=tls</Sip></Dial></Response>';
   const r=createBdoVoiceRouter({enabled:true, number:to, openAiProjectId:projectId,
     readTwilio:req=>({ok:true,tenant,params:req.p}), providerFor:()=>assert.fail('legacy read is forbidden in managed mode'),
     managedRouteForCall:f.managed.routeForCall, safeFallback:t=>{assert.equal(t,tenant);return fallback;}});
-  assert.deepEqual(await xmlTest(r,params(1)),{code:200,xml:grokDial});
+  assert.deepEqual(await xmlTest(r,params(1)),{code:200,xml:fallback});
   f.select('grok',grok);
   const one=await xmlTest(r,params(2));
   assert.match(one.xml,/sip\.voice\.x\.ai;transport=tls\?X-BDO-Route=/);
@@ -46,7 +45,7 @@ test('managed TwiML never falls back to an env provider; empty selection dials G
   assert.ok(!two.xml.includes(openai));
   const openMarker=two.xml.match(/X-BDO-Route=([^<]+)/)[1];
   f.select();
-  assert.deepEqual(await xmlTest(r,params(4)),{code:200,xml:grokDial});
+  assert.deepEqual(await xmlTest(r,params(4)),{code:200,xml:fallback});
   assert.deepEqual(await xmlTest(r,params(2)),one);
   assert.equal(f.managed.bindIncoming('grok',sip(grokMarker),'rtc_fixture_grok').auth.apiKey,grok);
   assert.equal(f.managed.bindIncoming('openai',sip(openMarker),'rtc_fixture_openai').auth.apiKey,openai);
@@ -60,7 +59,7 @@ test('managed TwiML never falls back to an env provider; empty selection dials G
 test('managed OpenAI takes the authorized call-scoped key for accept, socket and late hangup only', async () => {
   const f=managedFixture(), operations=[];
   f.select('openai',openai);
-  const {marker}=f.managed.routeForCall(params(5));
+  const {marker}=await f.managed.routeForCall(params(5));
   f.select('grok',grok);
   class MockSocket extends EventTarget {
     readyState=1;
