@@ -15,17 +15,56 @@ const AUDIT_LIMIT = 96;
 const AAD = Buffer.from('bestdealon:voice-admin:v1');
 const existsProvider = p => typeof p === 'string' && PROVIDERS.includes(p);
 function err(code) { return Object.assign(new Error(code), { code }); }
-function emptyState() { return { version:1, active:null, providers:{ grok:null, openai:null }, revision:{ grok:0, openai:0 }, audit:[] }; }
-function statusFor(s) {
-  return { active:s.active, providers:{ grok:{ connected:!!s.providers.grok }, openai:{ connected:!!s.providers.openai } } };
+function emptyState() {
+  return { version:1, active:'grok', providers:{ grok:null, openai:null },
+    linked:{ grok:false, openai:false }, unlinked:{ grok:false, openai:false },
+    revision:{ grok:0, openai:0 }, audit:[] };
+}
+function usableKey(provider, value) {
+  return typeof value === 'string' && KEY[provider].test(value) ? value : null;
+}
+function ensureFlags(state) {
+  for (const name of ['linked', 'unlinked']) {
+    if (!state[name] || typeof state[name] !== 'object' || Array.isArray(state[name])) state[name] = {};
+    for (const p of PROVIDERS) if (typeof state[name][p] !== 'boolean') state[name][p] = false;
+  }
+}
+// A pasted key or an explicit server-key link is connected. An env key alone is not,
+// and an unlink stays disconnected until the owner links or saves again.
+function providerView(provider, state, envKey) {
+  const server = usableKey(provider, envKey);
+  const saved = typeof state.providers[provider] === 'string' ? state.providers[provider] : null;
+  if (state.unlinked?.[provider] === true) return { connected:false, server_available:!!server, source:null, key:null };
+  if (saved) return { connected:true, server_available:!!server, source:'entered', key:saved };
+  if (state.linked?.[provider] === true && server) return { connected:true, server_available:true, source:'server', key:server };
+  return { connected:false, server_available:!!server, source:null, key:null };
+}
+function selection(state) {
+  if (existsProvider(state.active) && state.unlinked?.[state.active] !== true) return state.active;
+  if (state.active == null && state.unlinked?.grok !== true) return 'grok';
+  return null;
+}
+function present(state, envKeys, routingMode, readyFor) {
+  ensureFlags(state);
+  const views = Object.fromEntries(PROVIDERS.map(p => [p, providerView(p, state, envKeys?.[p])]));
+  const selected = selection(state);
+  const answering = routingMode === 'managed_router_enabled' && selected && views[selected].connected && readyFor?.(selected) === true
+    ? selected : 'grok';
+  const body = {
+    active: selected && views[selected].connected ? selected : null,
+    selected, answering,
+    providers: Object.fromEntries(PROVIDERS.map(p => { const { key, ...card } = views[p]; return [p, card]; })),
+  };
+  if (routingMode) body.routing_mode = routingMode;
+  return { body, keys: Object.fromEntries(PROVIDERS.map(p => [p, views[p].key])) };
 }
 function safeState(s) {
   if (!s || s.version !== 1 || (s.active !== null && !existsProvider(s.active)) || !s.providers ||
       PROVIDERS.some(p => s.providers[p] !== null && (typeof s.providers[p] !== 'string' || !KEY[p].test(s.providers[p]))) ||
       !s.revision || PROVIDERS.some(p => !Number.isSafeInteger(s.revision[p]) || s.revision[p] < 0) ||
-      (s.active !== null && !s.providers[s.active]) || !Array.isArray(s.audit) || s.audit.length > AUDIT_LIMIT) throw err('vault_unavailable');
+      !Array.isArray(s.audit) || s.audit.length > AUDIT_LIMIT) throw err('vault_unavailable');
   for (const entry of s.audit) {
-    if (!entry || typeof entry.at !== 'string' || !['save','remove','activate'].includes(entry.action) ||
+    if (!entry || typeof entry.at !== 'string' || !['save','remove','activate','bind_server'].includes(entry.action) ||
         !existsProvider(entry.provider) || (entry.active !== null && !existsProvider(entry.active))) throw err('vault_unavailable');
   }
   return s;
@@ -84,7 +123,7 @@ function vaultFor({ dataDir, encryptionSecret }) {
       const state = load();
       mutator(state);
       persist(state);
-      return statusFor(state);
+      return state;
     } finally { try { fs.closeSync(fd); } finally { fs.unlinkSync(lock); } }
   }
   return { load, update };
@@ -120,8 +159,12 @@ async function readCommand(req) {
   } catch { throw err('invalid_request'); }
   let obj;
   try { obj = JSON.parse(Buffer.concat(chunks, size).toString('utf8')); } catch { throw err('invalid_request'); }
-  if (!obj || Array.isArray(obj) || !existsProvider(obj.provider) || !['save','remove','activate'].includes(obj.action) ||
-      Object.keys(obj).some(k => !['provider','action','key'].includes(k)) ||
+  if (!obj || Array.isArray(obj) || !existsProvider(obj.provider) || !['save','remove','activate','bind_server'].includes(obj.action)) throw err('invalid_request');
+  if (obj.action === 'bind_server') {
+    if (Object.keys(obj).length !== 3 || obj.confirm !== 'USE_SERVER_CREDENTIAL' || Object.hasOwn(obj, 'key')) throw err('invalid_request');
+    return obj;
+  }
+  if (Object.keys(obj).some(k => !['provider','action','key'].includes(k)) ||
       (obj.action === 'save' ? !Object.hasOwn(obj,'key') : Object.hasOwn(obj,'key'))) throw err('invalid_request');
   if (obj.action === 'save' && (typeof obj.key !== 'string' || !KEY[obj.provider].test(obj.key))) throw err('invalid_key');
   return obj;
@@ -134,7 +177,8 @@ function json(res, status, payload) {
   return res.end(JSON.stringify(payload));
 }
 function createBdoVoiceAdmin({ enabled, tenant, dataDir, authToken, encryptionSecret, validateKey, readyFor,
-  clock = Date.now } = {}) {
+  envKeys = {}, routingMode, clock = Date.now } = {}) {
+  if (routingMode != null && routingMode !== 'managed_router_enabled' && routingMode !== 'legacy_router') routingMode = undefined;
   if (enabled !== true || tenant?.id !== 'bestdealon' || typeof authToken !== 'string' ||
       !TOKEN.test(authToken) || !TOKEN.test(encryptionSecret || '') || authToken === encryptionSecret ||
       typeof validateKey !== 'function' || typeof readyFor !== 'function') return null;
@@ -156,37 +200,53 @@ function createBdoVoiceAdmin({ enabled, tenant, dataDir, authToken, encryptionSe
     if (req.headers.origin || req.headers['sec-fetch-mode']) return json(res, 403, { error:'forbidden' });
     if (req.method !== 'POST' && req.method !== 'GET') return json(res, 405, { error:'method_not_allowed' });
     try {
-      if (req.method === 'GET') return json(res, 200, statusFor(vault.load()));
-      const { action, provider, key } = await readCommand(req);
+      if (req.method === 'GET') return json(res, 200, present(vault.load(), envKeys, routingMode, readyFor).body);
+      const command = await readCommand(req);
+      const { action, provider, key } = command;
       let snapshot;
       if (action === 'save') await requireValid(provider, key);
+      if (action === 'bind_server') {
+        const serverKey = usableKey(provider, envKeys?.[provider]);
+        if (!serverKey) throw err('provider_not_connected');
+        await requireValid(provider, serverKey);
+      }
       if (action === 'activate') {
         const before = vault.load();
-        snapshot = { key:before.providers[provider], revision:before.revision[provider] };
+        const resolved = present(before, envKeys, routingMode, readyFor);
+        snapshot = { key:resolved.keys[provider], revision:before.revision[provider] };
         if (!snapshot.key) throw err('provider_not_connected');
         requireReady(provider);
         await requireValid(provider, snapshot.key);
       }
-      const result = vault.update(state => {
+      const state = vault.update(state => {
+        ensureFlags(state);
         if (action === 'save') {
-          const empty = !PROVIDERS.some(p => state.providers[p]);
-          if (empty || state.active === provider) requireReady(provider);
+          const connected = PROVIDERS.some(p => providerView(p, state, envKeys?.[p]).connected);
+          if (!connected || state.active === provider) requireReady(provider);
           state.providers[provider] = key;
+          state.unlinked[provider] = false;
           state.revision[provider]++;
-          if (empty) state.active = provider;
+          if (selection(state) == null) state.active = provider;
+        } else if (action === 'bind_server') {
+          state.linked[provider] = true;
+          state.unlinked[provider] = false;
+          state.revision[provider]++;
         } else if (action === 'activate') {
           if (snapshot.revision !== state.revision[provider]) throw err('settings_changed');
           requireReady(provider);
           state.active = provider;
+          state.unlinked[provider] = false;
         } else {
           state.providers[provider] = null;
+          state.linked[provider] = false;
+          state.unlinked[provider] = true;
           state.revision[provider]++;
           if (state.active === provider) state.active = null;
         }
         state.audit.push({ at:new Date(clock()).toISOString(), action, provider, active:state.active });
         state.audit = state.audit.slice(-AUDIT_LIMIT);
       });
-      return json(res, 200, result);
+      return json(res, 200, present(state, envKeys, routingMode, readyFor).body);
     } catch (e) {
       const code = Object.hasOwn(CODE_STATUS, e?.code || '') ? e.code : 'vault_unavailable';
       return json(res, CODE_STATUS[code], { error:code });
@@ -194,8 +254,11 @@ function createBdoVoiceAdmin({ enabled, tenant, dataDir, authToken, encryptionSe
   }
   function snapshotForRouting() {
     const state = vault.load();
-    const provider = state.active;
-    return provider && readyFor(provider) === true ? { provider, key:state.providers[provider] } : null;
+    const { body, keys } = present(state, envKeys, routingMode, readyFor);
+    const provider = body.selected;
+    if (!provider || !keys[provider] || readyFor(provider) !== true) return null;
+    // An env-backed Grok selection uses the same unmarked SIP path the line already answers on.
+    return { provider, key:keys[provider], direct:provider === 'grok' && state.providers.grok == null };
   }
   return { route, snapshotForRouting };
 }

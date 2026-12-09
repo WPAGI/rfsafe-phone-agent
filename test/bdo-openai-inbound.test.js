@@ -102,6 +102,29 @@ test('cancelled responses and unregistered tools never trigger backend effects',
   assert.deepEqual(JSON.parse(f.ws.sent[1].item.output), { ok: false, error: 'invalid_tool_request' });
   f.ws.close();
 });
+test('a customer session keeps send, message and transfer tools and the 900 second limit', async () => {
+  const names = ['kb_answer', 'send_link_sms', 'send_email', 'take_message', 'transfer_to_human'];
+  const runs = [];
+  const tools = { definitions: () => names.map(name => ({ type:'function', name, parameters:{ type:'object' } })),
+    ctxCall: () => ({ run: async (name) => { runs.push(name); return { ok:true, sent:name === 'send_link_sms' || name === 'send_email' }; } }) };
+  const delays = [];
+  const orig = global.setTimeout;
+  global.setTimeout = (fn, ms, ...rest) => { delays.push(ms); const timer = orig(fn, ms, ...rest); timer.unref?.(); return timer; };
+  try {
+    const f = fixture({ prepareCall: () => ({ instructions:'Use the approved knowledge base.', greeting:'Hello from Best Deal On.',
+      voice:'marin', maxSeconds:900, tools }) });
+    assert.deepEqual((await f.handler.handle(request({ id:'wh_tools', callId:'rtc_tools' }))).body, { accepted:true });
+    assert.deepEqual(JSON.parse(f.http[0].init.body).tools.map(tool => tool.name), names);
+    assert.ok(delays.includes(900000));
+    f.ws.open();
+    f.ws.emit({ type:'response.function_call_arguments.done', response_id:'resp_send', call_id:'tool_send',
+      name:'send_link_sms', arguments:'{"url":"https://bestdealon.app/"}' });
+    f.ws.emit({ type:'response.done', response:{ id:'resp_send', status:'completed' } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(runs, ['send_link_sms']);
+    f.ws.close();
+  } finally { global.setTimeout = orig; }
+});
 test('accept failure attaches no socket and is not automatically retried', async () => {
   let requests = 0;
   const f = fixture({ fetchImpl: async () => { requests++; return { ok: false }; } });

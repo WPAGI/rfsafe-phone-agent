@@ -153,7 +153,6 @@ test('site consent opt-outs and bad provider receipts are fail-closed and never 
   assert.deepEqual(failed.requests.map(x=>x.channel),['sms','email']);
   assert.deepEqual((await failed.status()).body.delivery,{sms:'unconfirmed',email:'unconfirmed'});
 });
-
 test('spoken two-channel owner request has a consistent tools-derived contract and safe diagnostics',async t=>{
   const f=setup(t);
   await f.open();
@@ -209,6 +208,39 @@ test('new instructions never advertise a channel missing from the exact model ma
   assert.doesNotMatch(cfg.instructions,/send_owner_test_sms/);
   const lookup=setup(t,{ownerFlag:false});
   await lookup.open();
-  assert.match(lookup.accepts[0].instructions,/lookup-only/);
-  assert.doesNotMatch(lookup.accepts[0].instructions,/send_owner_test_|set_email_address/);
+  assert.match(lookup.accepts[0].instructions,/send_link_sms/);
+  assert.doesNotMatch(lookup.accepts[0].instructions,/lookup-only|send_owner_test_/);
+  assert.ok(lookup.accepts[0].tools.some(tool => tool.name === 'send_email'));
+});
+test('a customer GPT call gets Grok send tools, the same instructions, and the handlers actually deliver', async t => {
+  const f = setup(t);
+  const caller = '+15550100777';
+  const delays = [];
+  const orig = setTimeout;
+  global.setTimeout = (fn, ms, ...rest) => { delays.push(ms); const timer = orig(fn, ms, ...rest); timer.unref?.(); return timer; };
+  try {
+    assert.deepEqual((await f.open({ phone: caller })).body, { accepted: true });
+    const accepted = f.accepts[0];
+    const names = accepted.tools.map(tool => tool.name);
+    for (const name of ['set_text_number', 'send_link_sms', 'set_email_address', 'send_email', 'take_message', 'transfer_to_human']) {
+      assert.ok(names.includes(name), name);
+    }
+    assert.doesNotMatch(accepted.instructions, /Lookup only|inbound test|do not offer or claim to send/);
+    assert.match(accepted.instructions, /send_link_sms/);
+    assert.match(accepted.instructions, /send_email/);
+    assert.ok(delays.includes(120000));
+    assert.ok(!delays.includes(900000));
+    async function invoke(name, args) {
+      const call_id = 'cust_' + name, response_id = 'resp_' + name;
+      f.ws.emit({ type: 'response.function_call_arguments.done', call_id, response_id, name, arguments: JSON.stringify(args) });
+      f.ws.emit({ type: 'response.done', response: { id: response_id, status: 'completed' } });
+      await new Promise(resolve => setImmediate(resolve));
+      return JSON.parse(f.ws.output.find(item => item.item?.call_id === call_id)?.item.output ?? 'null');
+    }
+    assert.equal((await invoke('set_text_number', { use_caller_id: true })).confirmed, true);
+    assert.equal((await invoke('send_link_sms', { url: 'https://bestdealon.app/', news_optin: false })).sent, true);
+    assert.equal((await invoke('set_email_address', { email: 'caller@example.invalid', caller_said_yes: true })).confirmed, true);
+    assert.equal((await invoke('send_email', { urls: ['https://bestdealon.app/'], topic: 'A page', newsletter_optin: false })).sent, true);
+    assert.deepEqual(f.requests.map(row => [row.channel, row.to]), [['sms', caller], ['email', ['caller@example.invalid']]]);
+  } finally { global.setTimeout = orig; }
 });

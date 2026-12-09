@@ -36,7 +36,7 @@ async function listen(t, config = {}) {
         res.on('data', b => chunks.push(b));
         res.on('end', () => {
           const raw = Buffer.concat(chunks).toString('utf8');
-          for (const secret of [authToken, encryptionSecret, grok, otherGrok, openai, deniedKey]) assert.ok(!raw.includes(secret));
+          for (const secret of [authToken, encryptionSecret, grok, otherGrok, openai, deniedKey, ...(config.secrets || [])]) assert.ok(!raw.includes(secret));
           resolve({ status:res.statusCode, body:JSON.parse(raw), headers:res.headers });
         });
       });
@@ -46,8 +46,12 @@ async function listen(t, config = {}) {
   }
   return { dataDir, request, admin, post: (action,provider,key) => request({ method:'POST', body:{ action,provider,...(key !== undefined ? { key } : {}) } }) };
 }
-function expected(active, grokConnected = false, openAiConnected = false) {
-  return { active, providers:{ grok:{ connected:grokConnected }, openai:{ connected:openAiConnected } } };
+function card(connected) {
+  return { connected, server_available:false, source:connected ? 'entered' : null };
+}
+function expected(active, grokConnected = false, openAiConnected = false, selected) {
+  const sel = arguments.length >= 4 ? selected : (active == null ? 'grok' : active);
+  return { active, selected:sel, answering:'grok', providers:{ grok:card(grokConnected), openai:card(openAiConnected) } };
 }
 
 test('managed status empty; authorization, same-site browser signals, strict path, and feature/tenant/key gates', async t => {
@@ -73,11 +77,11 @@ test('complete owner lifecycle with persisted disconnect tombstones and audit me
   assert.deepEqual((await f.post('activate','openai')).body, expected('openai',true,true));
   assert.deepEqual((await f.post('remove','grok')).body, expected('openai',false,true));
   assert.deepEqual((await f.post('save','grok',grok)).body, expected('openai',true,true));
-  assert.deepEqual((await f.post('remove','openai')).body, expected(null,true,false));
-  assert.deepEqual((await (await listen(t, { dataDir:f.dataDir })).request()).body, expected(null,true,false));
+  assert.deepEqual((await f.post('remove','openai')).body, expected('grok',true,false));
+  assert.deepEqual((await (await listen(t, { dataDir:f.dataDir })).request()).body, expected('grok',true,false));
   assert.deepEqual((await f.post('activate','grok')).body, expected('grok',true));
-  assert.deepEqual((await f.post('remove','grok')).body, expected(null));
-  assert.deepEqual((await (await listen(t, { dataDir:f.dataDir })).request()).body, expected(null));
+  assert.deepEqual((await f.post('remove','grok')).body, expected(null,false,false,null));
+  assert.deepEqual((await (await listen(t, { dataDir:f.dataDir })).request()).body, expected(null,false,false,null));
   assert.deepEqual((await f.post('save','openai',openai)).body, expected('openai',false,true));
   const file = path.join(f.dataDir,'bdo-voice-providers.enc.json');
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
@@ -124,8 +128,10 @@ test('simultaneous validated saves preserve both keys and select only the first 
   const outcomes = await Promise.all([f.post('save','grok',grok),f.post('save','openai',openai)]);
   assert.deepEqual(outcomes.map(x=>x.status),[200,200]);
   const state = (await f.request()).body;
-  assert.deepEqual(state, expected(state.active,true,true));
-  assert.equal(state.active, outcomes.find(x => x.body.providers.grok.connected !== x.body.providers.openai.connected).body.active);
+  assert.equal(state.selected, 'grok');
+  assert.equal(state.active, 'grok');
+  assert.equal(state.providers.grok.connected && state.providers.openai.connected, true);
+  assert.ok(outcomes.some(x => x.body.providers.grok.connected !== x.body.providers.openai.connected));
 });
 
 test('activation cannot commit a credential replaced during its validation', async t => {
@@ -141,7 +147,7 @@ test('activation cannot commit a credential replaced during its validation', asy
   await f.post('save','grok',otherGrok);
   release();
   assert.deepEqual((await activate).body,{ error:'settings_changed' });
-  assert.deepEqual((await f.request()).body,expected('openai',true,true));
+  assert.deepEqual((await f.request()).body,expected('grok',true,true));
   assert.equal((await f.post('activate','grok')).status,200);
 });
 
@@ -164,4 +170,39 @@ test('fixed authentication GET probes use only known hosts, no redirect, no resp
     const testCheck=createProviderKeyCheck({fetchImpl:async()=>({status})});
     assert.equal(await testCheck('grok',grok),[401,403].includes(status)?'invalid':'unavailable');
   }
+});
+
+test('server env keys link only when asked, grok starts selected, and an unlink stays disconnected', async t => {
+  const envGrok = 'xai-envonly' + 'E'.repeat(24), envOpen = 'sk-envonly' + 'E'.repeat(24);
+  let sawEnvOpen = false;
+  const f = await listen(t, { secrets:[envGrok, envOpen], envKeys:{ grok:envGrok, openai:envOpen },
+    validateKey: async (provider, key) => { if (provider === 'openai' && key === envOpen) sawEnvOpen = true; return 'valid'; } });
+  const idle = { connected:false, server_available:true, source:null };
+  const linked = { connected:true, server_available:true, source:'server' };
+  assert.deepEqual((await f.request()).body, { active:null, selected:'grok', answering:'grok', providers:{ grok:idle, openai:idle } });
+  assert.equal(f.admin.snapshotForRouting(), null);
+  const bound = await f.request({ method:'POST', body:{ action:'bind_server', provider:'grok', confirm:'USE_SERVER_CREDENTIAL' } });
+  assert.equal(bound.status, 200);
+  assert.deepEqual(bound.body.providers.grok, linked);
+  assert.equal(bound.body.selected, 'grok');
+  assert.equal(bound.body.active, 'grok');
+  assert.equal(bound.body.answering, 'grok');
+  assert.deepEqual(f.admin.snapshotForRouting(), { provider:'grok', key:envGrok, direct:true });
+  assert.equal((await f.request({ method:'POST', body:{ action:'bind_server', provider:'openai', confirm:'USE_SERVER_CREDENTIAL' } })).body.selected, 'grok');
+  const activated = await f.post('activate', 'openai');
+  assert.equal(activated.status, 200);
+  assert.equal(activated.body.active, 'openai');
+  assert.equal(activated.body.selected, 'openai');
+  assert.equal(sawEnvOpen, true);
+  assert.deepEqual(f.admin.snapshotForRouting(), { provider:'openai', key:envOpen, direct:false });
+  const removed = await f.post('remove', 'openai');
+  assert.deepEqual(removed.body.providers.openai, idle);
+  assert.equal(removed.body.selected, 'grok');
+  const stored = fs.readFileSync(path.join(f.dataDir, 'bdo-voice-providers.enc.json'), 'utf8');
+  assert.ok(!stored.includes(envGrok) && !stored.includes(envOpen));
+  const again = await listen(t, { dataDir:f.dataDir, secrets:[envGrok, envOpen], envKeys:{ grok:envGrok, openai:envOpen } });
+  assert.equal((await again.request()).body.providers.openai.connected, false);
+  assert.equal((await f.post('remove', 'grok')).body.providers.grok.connected, false);
+  assert.equal((await f.request()).body.providers.grok.connected, false);
+  assert.equal((await f.request()).body.selected, null);
 });

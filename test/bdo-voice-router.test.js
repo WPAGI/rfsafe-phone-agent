@@ -1,9 +1,14 @@
 'use strict';
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 const { createBdoVoiceRouter, ROUTE } = require('../src/bdo-voice-router');
+const { createBdoVoiceAdmin } = require('../src/bdo-voice-admin');
+const { createManagedVoice } = require('../src/bdo-managed-voice');
 
 const to = '+15550100002';
 const from = '+15550101188';
@@ -109,6 +114,62 @@ test('withheld caller goes to Grok without issuing an OpenAI marker', async (t) 
   const client = await fixture(t, { ...online, issueOpenAiMarker: () => { calls++; return marker; } });
   expectSip(await client({ params: { ...fields, From: 'anonymous' } }), grok);
   assert.equal(calls, 0);
+});
+
+test('managed routing with an empty selection dials Grok and never the unavailable fallback', async (t) => {
+  const fallback = '<Response><Say>assistant unavailable</Say></Response>';
+  for (const managedRouteForCall of [async () => null, async () => { throw new Error('selection failed'); },
+      async () => ({ provider:'grok', direct:true })]) {
+    const client = await fixture(t, { managedRouteForCall, safeFallback: () => fallback,
+      providerFor: () => assert.fail('legacy provider must not run') });
+    const result = await client();
+    expectSip(result, grok);
+    assert.doesNotMatch(result.body, /unavailable|X-BDO-Route/);
+  }
+});
+
+test('a signed Twilio request routes to Grok or a signed OpenAI call from the selection', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdo-signed-route-'));
+  t.after(() => fs.rmSync(dataDir, { recursive:true, force:true }));
+  const token = 'cd'.repeat(32), secret = 'ef'.repeat(32);
+  const envGrok = 'xai-routekey' + 'K'.repeat(24), envOpen = 'sk-routekey' + 'K'.repeat(24);
+  const admin = createBdoVoiceAdmin({ enabled:true, tenant, dataDir, authToken:token, encryptionSecret:secret,
+    validateKey: async () => 'valid', readyFor: () => true, envKeys:{ grok:envGrok, openai:envOpen } });
+  const managed = createManagedVoice({ env:{ BDO_VOICE_ROUTER_NUMBER:to, BDO_OPENAI_PROJECT_ID:project, BDO_OPENAI_INBOUND_ENABLED:'1',
+    BDO_OPENAI_WEBHOOK_SECRET:'whsec_' + Buffer.alloc(32, 9).toString('base64'), BDO_VOICE_ROUTE_SECRET:'44'.repeat(32) },
+    tenant, getVoiceAdmin:() => admin, grokSigningReady:true, callerIdFromSip:() => from });
+  const adminServer = http.createServer((req, res) => admin.route(req, res));
+  await new Promise((resolve) => adminServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => { adminServer.closeAllConnections(); adminServer.close(); });
+  async function post(action, provider, extra = {}) {
+    const data = JSON.stringify({ action, provider, ...extra });
+    const body = await new Promise((resolve, reject) => {
+      const req = http.request({ hostname:'127.0.0.1', port:adminServer.address().port, path:'/internal/bdo/voice-providers', method:'POST',
+        headers:{ authorization:'Bearer ' + token, 'content-type':'application/json', 'content-length':Buffer.byteLength(data) } }, res => {
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => resolve({ status:res.statusCode, raw:Buffer.concat(chunks).toString('utf8') }));
+      });
+      req.on('error', reject);
+      req.end(data);
+    });
+    assert.equal(body.status, 200, body.raw);
+    assert.ok(!body.raw.includes(envGrok) && !body.raw.includes(envOpen));
+    return JSON.parse(body.raw);
+  }
+  const fallback = '<Response><Say>assistant unavailable</Say></Response>';
+  const client = await fixture(t, { openAiProjectId:project, managedRouteForCall:params => managed.routeForCall(params),
+    safeFallback:() => fallback, providerFor:() => assert.fail('legacy provider must not run') });
+  await post('bind_server', 'grok', { confirm:'USE_SERVER_CREDENTIAL' });
+  await post('bind_server', 'openai', { confirm:'USE_SERVER_CREDENTIAL' });
+  const grokCall = await client();
+  expectSip(grokCall, grok);
+  assert.doesNotMatch(grokCall.body, /unavailable|api.openai.com|X-BDO-Route/);
+  await post('activate', 'openai');
+  const gptCall = await client({ params:{ ...fields, CallSid:'CA' + '2'.repeat(32) } });
+  assert.equal(gptCall.status, 200);
+  assert.match(gptCall.body, /sip:proj_OnlyFixture123@sip\.api\.openai\.com;transport=tls;secure=true\?X-BDO-Route=[A-Za-z0-9_.~-]{10,}/);
+  assert.doesNotMatch(gptCall.body, /unavailable|xai-routekey|sk-routekey/);
 });
 
 test('destination override request fields are ignored and malformed admin selections fail closed', async (t) => {

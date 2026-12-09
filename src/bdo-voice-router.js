@@ -53,14 +53,17 @@ function createBdoVoiceRouter(options = {}) {
     const dial = (uri) => finish(res, 200, '<?xml version="1.0" encoding="UTF-8"?>' +
       '<Response><Dial answerOnBridge="true" timeout="20"><Sip>' + escapeXml(uri) + '</Sip></Dial></Response>');
     if (typeof managedRouteForCall === 'function') {
-      const fallback = () => typeof safeFallback === 'function' ? finish(res, 200, safeFallback(tenant)) : finish(res, 503);
+      // An empty or unusable selection stays on the live Grok SIP path. Never play the
+      // assistant-unavailable message because the owner has not picked a provider.
+      const grokDial = () => dial(grokUri);
       let bound;
-      try { bound = await managedRouteForCall(params); } catch { return fallback(); }
-      if (!bound || typeof bound.marker !== 'string' || !MARKER.test(bound.marker)) return fallback();
+      try { bound = await managedRouteForCall(params); } catch { return grokDial(); }
+      if (bound?.direct === true || (bound?.provider === 'grok' && (bound.marker == null || bound.marker === ''))) return grokDial();
+      if (!bound || typeof bound.marker !== 'string' || !MARKER.test(bound.marker)) return grokDial();
       const suffix = '?X-BDO-Route=' + encodeURIComponent(bound.marker);
       if (bound.provider === 'grok') return dial(grokUri + suffix);
       if (bound.provider === 'openai' && PROJECT_ID.test(openAiProjectId || '')) return dial(openAiUri() + suffix);
-      return fallback();
+      return grokDial();
     }
     let selected;
     try { selected = await providerFor(tenant); } catch { return finish(res, 503); }
