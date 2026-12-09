@@ -24,7 +24,7 @@ function finish(res, status, body = '') {
 }
 
 function createBdoVoiceRouter(options = {}) {
-  const { enabled, number, readTwilio, accountSid, openAiProjectId, issueOpenAiMarker, managedRouteForCall, safeFallback,
+  const { enabled, number, readTwilio, accountSid, openAiProjectId, issueOpenAiMarker, managedRouteForCall, safeFallback, openAiStaffTransfer,
     providerFor = () => 'grok', openAiReady = () => false, grokNumber = number } = options;
   return async function bdoVoiceRouter(req, res) {
     if (enabled !== true || req.url !== ROUTE || req.method !== 'POST') return finish(res, 404);
@@ -50,8 +50,11 @@ function createBdoVoiceRouter(options = {}) {
     }
     const grokUri = 'sip:' + grokNumber + '@sip.voice.x.ai;transport=tls';
     const openAiUri = () => 'sip:' + openAiProjectId + '@sip.api.openai.com;transport=tls;secure=true';
-    const dial = (uri) => finish(res, 200, '<?xml version="1.0" encoding="UTF-8"?>' +
-      '<Response><Dial answerOnBridge="true" timeout="20"><Sip>' + escapeXml(uri) + '</Sip></Dial></Response>');
+    const dial = (uri, transfer = null) => finish(res, 200, '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<Response><Dial answerOnBridge="true" timeout="20"' + (transfer ?
+        ' referUrl="' + escapeXml(transfer.refer) + '" referMethod="POST"><Sip statusCallback="' +
+        escapeXml(transfer.sipStatus) + '" statusCallbackMethod="POST" statusCallbackEvent="initiated answered">' :
+        '><Sip>') + escapeXml(uri) + '</Sip></Dial></Response>');
     if (typeof managedRouteForCall === 'function') {
       const unavailable = () => finish(res, 200, typeof safeFallback === 'function'
         ? safeFallback(tenant) : '<Response><Say>The voice assistant is unavailable.</Say></Response>');
@@ -61,7 +64,7 @@ function createBdoVoiceRouter(options = {}) {
       if (!bound || typeof bound.marker !== 'string' || !MARKER.test(bound.marker)) return unavailable();
       const suffix = '?X-BDO-Route=' + encodeURIComponent(bound.marker);
       if (bound.provider === 'grok') return dial(grokUri + suffix);
-      if (bound.provider === 'openai' && PROJECT_ID.test(openAiProjectId || '')) return dial(openAiUri() + suffix);
+      if (bound.provider === 'openai' && PROJECT_ID.test(openAiProjectId || '')) return dial(openAiUri() + suffix, openAiStaffTransfer?.(params,bound));
       return unavailable();
     }
     let selected;

@@ -88,6 +88,9 @@ class Tools {
           if (t.transfer_hours_only === true && !inHours(t.hours, this.d.now ? this.d.now() : new Date())) return { ok: false, error: 'after_hours', say: 'The team is away right now. I can take a message or text you a link.' };
           const r = await this.d.callControl.refer(ctx.callId, t.transfer_target);
           log('call.transfer', { tenant: t.id, call: ctx.callId, ok: r.ok, status: r.status });
+          if (r.ok && r.pending === true) return {ok:true,transfer_requested:true,say:'I’ve requested the transfer. Please hold while I try to connect you.'};
+          if (r.reason === 'staff_no_answer') return {ok:false,error:'transfer_no_answer',say:'I couldn’t reach anyone. I can take a message.'};
+          if (r.reason === 'staff_handoff_unconfirmed') return {ok:false,error:'transfer_unconfirmed',say:'I couldn’t confirm the transfer. I can take a message.'};
           return r.ok ? { ok: true, transferred: true } : { ok: false, error: 'transfer_failed', status: r.status, say: 'I could not reach anyone. I can take a message.' };
         }
         case 'take_message': {

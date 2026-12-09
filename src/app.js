@@ -184,6 +184,13 @@ function createApp(d) {
     const setup = createProviderSetup({ env: d.env, findTenant: (num) => d.tenants.forNumber(num), callerIdFromSip, clock: d.clock });
     if (!setup) return null;
     const { createBdoVoiceRouter } = require('./bdo-voice-router');
+    const {createStaffTransfer,isStaffTransferCallback}=require('./bdo-staff-transfer');
+    const staff=managedBdoRouting ? createStaffTransfer({
+      enabled:bdoVoiceEnv.BDO_OPENAI_STAFF_TRANSFER_ENABLED==='1',
+      tenant:setup.tenant, number:setup.number, accountSid:d.env.BDO_VOICE_TWILIO_ACCOUNT_SID || undefined, publicBaseUrl:d.publicBaseUrl,
+      verify:(req,p)=>verifyTenantTwilio(setup.tenant,sec,d.publicBaseUrl+req.url,p,req.headers),
+      allowedHours:t=>t.transfer_hours_only!==true || inHours(t.hours,now()), clock:d.clock, log,
+    }) : null;
     const { createOpenAiInbound, createOpenAiCallControl } = require('./bdo-openai-inbound');
     const router = createBdoVoiceRouter({
       enabled: true, number: setup.number, readTwilio,
@@ -191,7 +198,7 @@ function createApp(d) {
       providerFor: setup.providerFor, openAiProjectId: setup.projectId,
       openAiReady: () => setup.openAiReady, issueOpenAiMarker: setup.issueOpenAiMarker,
       managedRouteForCall: managedBdoRouting ? params => managedBdoVoice?.routeForCall(params) : undefined,
-      safeFallback: voiceTwiml,
+      safeFallback: voiceTwiml, openAiStaffTransfer:staff?.issue,
     });
     const verifiedOwnerTestPath = d.mode === 'live' && (managedBdoRouting
       ? !!(bdoVoiceAdmin && managedBdoVoice?.verifyOpenAi)
@@ -204,7 +211,11 @@ function createApp(d) {
       enabled: managedBdoRouting ? !!managedBdoVoice?.verifyOpenAi : setup.openAiReady,
       apiKey: managedBdoRouting ? undefined : setup.key, keyFromAuthorization:managedBdoRouting,
       verifyWebhook: managedBdoRouting ? managedBdoVoice?.verifyOpenAi : setup.verifyWebhook,
-      authorizeIncoming: managedBdoRouting ? (data, { callId }) => managedBdoVoice?.bindIncoming('openai', data, callId).auth : setup.authorizeIncoming,
+      authorizeIncoming: managedBdoRouting ? (data, { callId }) => {
+        const auth=managedBdoVoice?.bindIncoming('openai',data,callId).auth;
+        if(auth)staff?.bind(data,callId,auth.caller);
+        return auth;
+      } : setup.authorizeIncoming,
       clock:d.clock, fetchImpl:d.bdoOpenAiFetch, openSocket:d.bdoOpenAiSocket,
       prepareCall: async ({ caller, tenant }, { callId }) => {
         const afterHours = !inHours(tenant.hours, now());
@@ -215,6 +226,10 @@ function createApp(d) {
           ? (returning?.firstName ? `Hi ${returning.firstName}, how can I help you?` : known.greeting || `Hi ${known.name}, how can I help you?`)
           : returning ? welcomeBack(returning, tenant) : tenant.disclosure.replace('{name}', tenant.name);
         const callControl = createOpenAiCallControl({ apiKey:managedBdoRouting ? undefined : setup.key, fetchImpl:d.bdoOpenAiFetch });
+        if(managedBdoRouting){
+          const refer=callControl.refer;
+          callControl.refer=(id,target)=>staff?.requestRefer(id,target,refer) ?? {ok:false,status:0,reason:'staff_transfer_unavailable'};
+        }
         const deliveryTools=ownerTest && require('./bdo-owner-test-dispatch').createBdoTestDispatch({
           tenant, caller, callId, ownerPhone:bdoVoiceEnv.BDO_OWNER_TEST_CALLER, ownerEmail:bdoVoiceEnv.BDO_OWNER_TEST_EMAIL,
           deps:{...d,log},
@@ -245,7 +260,7 @@ function createApp(d) {
       onError: (phase) => log('bdo.voice_pilot_error', { phase }),
       onDiagnostic: fields => log('bdo.openai_owner_delivery',fields),
     });
-    return { router, incoming, ownerTest };
+    return { router, incoming, ownerTest, staff, isStaffTransferCallback };
   })();
 
   async function twilioStatus(req, res) {
@@ -677,6 +692,7 @@ function createApp(d) {
       if (u.pathname.startsWith('/bdo/')) return await bdoVerify.route(req, res, u);
       if (u.pathname.startsWith('/api/owner/v1/')) return await ownerApi.route(req, res, u);
       if (u.pathname.startsWith('/twilio/owner/')) return await owner.route(req, res, u, (t, params) => verifyTenantTwilio(t, sec, d.publicBaseUrl + req.url, params, req.headers));
+      if (bdoPilot?.staff && bdoPilot.isStaffTransferCallback(req.url)) return await bdoPilot.staff.callback(req,res);
       if (bdoPilot && req.method === 'POST' && u.pathname === '/twilio/voice/router') return await bdoPilot.router(req, res);
       if (bdoPilot && req.method === 'POST' && req.url === '/openai/bdo/voice/incoming') {
         const { status, body } = await bdoPilot.incoming.handle({ rawBody: await readOpenAiVoiceBody(req), headers: req.headers });
